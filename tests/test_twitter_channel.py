@@ -149,8 +149,10 @@ def _read_cli(capsys, argv, monkeypatch):
     (["https://www.linkedin.com/posts/someone_title-activity-7500953346380292096-Dc9P"], "web"),
     (["https://www.linkedin.com/feed/update/urn:li:activity:7500953346380292096/"], "web"),
     (["https://www.linkedin.com/pulse/we-have-30-ai-agents-production-jason-m-lemkin-lmc5c"], "web"),
-    (["https://www.linkedin.com/in/satyanadella/"], "web"),
-    (["https://www.linkedin.com/company/anthropicresearch/"], "web"),
+    (["https://www.linkedin.com/in/satyanadella/"], "linkedin"),
+    (["https://www.linkedin.com/company/anthropicresearch/"], "linkedin"),
+    (["https://www.linkedin.com/in/satyanadella/recent-activity/all/"], "web"),
+    (["https://www.linkedin.com/company/anthropicresearch/posts/"], "web"),
     (["https://www.reddit.com/r/python/comments/abc/t/", "--backend", "jina"], "web"),
 ])
 def test_read_url_picks_the_channel_whose_read_covers_the_link(capsys, monkeypatch, argv, channel):

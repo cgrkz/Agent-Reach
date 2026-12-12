@@ -174,8 +174,10 @@ def test_linkedin_public_urls_are_normalized_for_unmodified_upstream(target, mon
 
 @pytest.mark.parametrize("target", ["https://linkedin.com.evil.test/jobs/view/123",
                                     "https://user@linkedin.com/jobs/view/123",
-                                    "https://www.linkedin.com/in/person"])
-def test_invalid_job_links_fail_before_public_or_browser_access(target, monkeypatch):
+                                    "https://linkedin.com.evil.test/in/person",
+                                    "https://www.linkedin.com/in/person/details/experience/",
+                                    "https://www.linkedin.com/feed/"])
+def test_invalid_read_links_fail_before_public_or_browser_access(target, monkeypatch):
     request = Mock(side_effect=AssertionError("invalid link triggered request"))
     monkeypatch.setattr(WebChannel, "_jina_read", request)
     monkeypatch.setattr(LinkedInChannel, "_opencli", request)
@@ -200,11 +202,11 @@ def test_added_linkedin_job_read_without_login_falls_back_to_public_page(monkeyp
     assert [a["result"] for a in out["meta"]["attempts"]][0] == "NEED_LOGIN"
 
 
-def test_non_job_linkedin_links_read_through_the_checked_web_route(monkeypatch, capsys):
-    monkeypatch.setattr(LinkedInChannel, "_opencli", Mock(side_effect=AssertionError("jobs-only tool used")))
+def test_linkedin_posts_and_articles_read_through_the_checked_web_route(monkeypatch, capsys):
+    monkeypatch.setattr(LinkedInChannel, "_opencli", Mock(side_effect=AssertionError("site tool used")))
     monkeypatch.setattr(WebChannel, "_jina_read", lambda self, **k: [make_item(
-        title="Anthropic | LinkedIn", url=k["target"], text=TEXT)])
-    assert cli.main(["read", "https://www.linkedin.com/company/anthropicresearch/"]) == 0
+        title="We have 30 AI agents in production | LinkedIn", url=k["target"], text=TEXT)])
+    assert cli.main(["read", "https://www.linkedin.com/pulse/we-have-30-ai-agents-production-jason-m-lemkin-lmc5c"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] and out["channel"] == "web"
 
