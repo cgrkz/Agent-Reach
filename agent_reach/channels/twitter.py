@@ -77,48 +77,71 @@ _ACCOUNTS_JS = r"""
     return best;
   }
   const order = [], info = {};
-  function card(a, low) {
-    let el = a;
-    for (let i = 0; i < 8 && el.parentElement; i++) {
-      const up = el.parentElement;
-      if ([...up.querySelectorAll('a[href^="/"]')].some((x) => { const h = handleOf(x); return h && h.toLowerCase() !== low; })) break;
-      el = up;
-    }
-    return el;
-  }
-  function collect() {
+  // Links per handle (case-insensitive) in the main column, minus the sidebar.
+  function linksByHandle() {
     const main = document.querySelector('main');
-    if (!main) return;
+    const per = new Map();
+    if (!main) return per;
     const side = sidebar();
     for (const a of main.querySelectorAll('a[href^="/"]')) {
       if (side && side.contains(a)) continue;
       const h = handleOf(a), low = h.toLowerCase();
       if (!h || low === TARGET || RESERVED.has(low)) continue;
-      if (!info[low]) { order.push(h); info[low] = { name: '', bio: '' }; }
-      if (!info[low].bio) {
-        const lines = ((card(a, low).innerText) || '').split('\n').map((x) => x.trim()).filter(Boolean);
-        const name = lines.find((x) => x !== '@' + h && !/^@/.test(x)) || '';
-        const skip = new Set([name, '@' + h, 'Follow', 'Following', 'Follows you', 'Unfollow', 'Pending']);
-        info[low].name = info[low].name || name;
-        info[low].bio = lines.filter((x) => !skip.has(x) && !/^Click to (?:Un)?follow/i.test(x)).join(' ').slice(0, 400);
-      }
+      if (!per.has(low)) per.set(low, []);
+      per.get(low).push(a);
+    }
+    return per;
+  }
+  // An account row links its photo and its name besides its @handle; an @mention
+  // in someone's bio is a single "@name" link, so it never counts as an account.
+  const isRow = (links) => links.some((a) => !((a.innerText || '').trim().startsWith('@')));
+  function card(a, rows) {
+    let el = a;
+    for (let i = 0; i < 8 && el.parentElement; i++) {
+      const up = el.parentElement;
+      if ([...up.querySelectorAll('a[href^="/"]')].some((x) => { const h = handleOf(x).toLowerCase(); return h && rows.has(h) && h !== handleOf(a).toLowerCase(); })) break;
+      el = up;
+    }
+    return el;
+  }
+  function collect() {
+    const per = linksByHandle();
+    const rows = new Set([...per].filter(([, links]) => isRow(links)).map(([low]) => low));
+    for (const [low, links] of per) {
+      if (!rows.has(low) || info[low]) continue;
+      const at = links.find((a) => /^@[A-Za-z0-9_]{1,15}$/.test((a.innerText || '').trim()));
+      const h = at ? at.innerText.trim().slice(1) : handleOf(links[0]);
+      const named = links.find((a) => { const t = (a.innerText || '').trim(); return t && !t.startsWith('@'); });
+      const name = named ? named.innerText.trim().split('\n')[0] : '';
+      const lines = ((card(links[0], rows).innerText) || '').split('\n').map((x) => x.trim()).filter(Boolean);
+      const skip = new Set([name, '@' + h, 'Follow', 'Following', 'Follows you', 'Unfollow', 'Pending']);
+      info[low] = { name, bio: lines.filter((x) => !skip.has(x) && !/^Click to (?:Un)?follow/i.test(x)).join(' ').slice(0, 400) };
+      order.push(h);
     }
   }
+  const gone = () => /(?:account|page) doesn.t exist|account (?:is )?suspended/i.test(text());
   for (let i = 0; i < 24; i++) {
     collect();
     if (order.length) break;
-    if (/this account doesn.t exist|account suspended/i.test(text())) return { kind: 'missing' };
+    if (gone()) return { kind: 'missing' };
     if (/these (?:posts|posts and replies) are protected|only approved followers/i.test(text())) return { kind: 'protected' };
     if (/rate limit|try again later/i.test(text())) return { kind: 'rate-limited' };
     if (/\/i\/flow\/login|\/login/.test(location.pathname)) return { kind: 'login' };
     await wait(500);
   }
-  for (let round = 0; round < 12 && order.length < LIMIT; round++) {
+  // The first rows render before the rest: let the list settle, then scroll for more.
+  for (let i = 0, stable = 0; i < 6 && stable < 2; i++) {
+    const before = order.length;
+    await wait(500);
+    collect();
+    stable = order.length === before ? stable + 1 : 0;
+  }
+  for (let round = 0, idle = 0; round < 15 && order.length < LIMIT && idle < 2; round++) {
     const before = order.length;
     window.scrollTo(0, document.documentElement.scrollHeight);
     await wait(1200);
     collect();
-    if (order.length === before) break;
+    idle = order.length === before ? idle + 1 : 0;
   }
   return { kind: 'ok', rows: order.slice(0, LIMIT).map((h) => ({ screen_name: h, ...info[h.toLowerCase()] })) };
 })()
