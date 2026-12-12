@@ -7,12 +7,27 @@ the user's notifications/bookmarks are not exposed.
 """
 
 import datetime as _dt
+import json
 import re
 from typing import Optional
 from urllib.parse import quote, urlsplit
 
-from agent_reach.backends.opencli import opencli_call, opencli_items
-from agent_reach.runtime.result import BAD_INPUT, UPSTREAM_BROKEN, ContentError, ReachError
+from agent_reach.backends.opencli import (
+    opencli_call,
+    opencli_items,
+    opencli_page_api_available,
+    opencli_page_eval,
+)
+from agent_reach.runtime.result import (
+    BAD_INPUT,
+    NEED_LOGIN,
+    NOT_FOUND,
+    RATE_LIMITED,
+    UPSTREAM_BROKEN,
+    ContentError,
+    ReachError,
+    make_item,
+)
 from agent_reach.utils.url import host_matches
 
 from .base import Action, Channel, Param
@@ -40,6 +55,105 @@ READ_COMMANDS = frozenset({"search", "thread", "profile", "tweets", "article", "
                            "followers", "following"})
 #: Upper bounds that keep account-list and list-timeline reads low-volume.
 LIMITS = {"trending": 50, "list": 100, "followers": 100, "following": 100}
+
+# X removed the data-testid hooks OpenCLI 2.1.0's followers/following/trending
+# adapters wait for ("Selector not found: [data-testid=primaryColumn]",
+# "No trends found"), while the pages still render for a signed-in browser.
+# These scripts read what the page shows: profile links in the main column
+# (minus the sidebar, found through its search box) and trend links, whose
+# search URL carries the topic. Read-only: they only look and scroll.
+_ACCOUNTS_JS = r"""
+(async () => {
+  const LIMIT = __LIMIT__, TARGET = __TARGET__.toLowerCase(), RESERVED = new Set(__RESERVED__);
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const text = () => (document.body && document.body.innerText) || '';
+  const handleOf = (a) => { const m = (a.getAttribute('href') || '').match(/^\/([A-Za-z0-9_]{1,15})$/); return m ? m[1] : ''; };
+  function sidebar() {
+    let el = document.querySelector('[data-testid="SearchBox_Search_Input"]'), best = null;
+    while (el && el.tagName !== 'MAIN') {
+      if (el.querySelector(`a[href$="/followers" i], a[href$="/following" i]`)) break;
+      best = el; el = el.parentElement;
+    }
+    return best;
+  }
+  const order = [], info = {};
+  function card(a, low) {
+    let el = a;
+    for (let i = 0; i < 8 && el.parentElement; i++) {
+      const up = el.parentElement;
+      if ([...up.querySelectorAll('a[href^="/"]')].some((x) => { const h = handleOf(x); return h && h.toLowerCase() !== low; })) break;
+      el = up;
+    }
+    return el;
+  }
+  function collect() {
+    const main = document.querySelector('main');
+    if (!main) return;
+    const side = sidebar();
+    for (const a of main.querySelectorAll('a[href^="/"]')) {
+      if (side && side.contains(a)) continue;
+      const h = handleOf(a), low = h.toLowerCase();
+      if (!h || low === TARGET || RESERVED.has(low)) continue;
+      if (!info[low]) { order.push(h); info[low] = { name: '', bio: '' }; }
+      if (!info[low].bio) {
+        const lines = ((card(a, low).innerText) || '').split('\n').map((x) => x.trim()).filter(Boolean);
+        const name = lines.find((x) => x !== '@' + h && !/^@/.test(x)) || '';
+        const skip = new Set([name, '@' + h, 'Follow', 'Following', 'Follows you', 'Unfollow', 'Pending']);
+        info[low].name = info[low].name || name;
+        info[low].bio = lines.filter((x) => !skip.has(x) && !/^Click to (?:Un)?follow/i.test(x)).join(' ').slice(0, 400);
+      }
+    }
+  }
+  for (let i = 0; i < 24; i++) {
+    collect();
+    if (order.length) break;
+    if (/this account doesn.t exist|account suspended/i.test(text())) return { kind: 'missing' };
+    if (/these (?:posts|posts and replies) are protected|only approved followers/i.test(text())) return { kind: 'protected' };
+    if (/rate limit|try again later/i.test(text())) return { kind: 'rate-limited' };
+    if (/\/i\/flow\/login|\/login/.test(location.pathname)) return { kind: 'login' };
+    await wait(500);
+  }
+  for (let round = 0; round < 12 && order.length < LIMIT; round++) {
+    const before = order.length;
+    window.scrollTo(0, document.documentElement.scrollHeight);
+    await wait(1200);
+    collect();
+    if (order.length === before) break;
+  }
+  return { kind: 'ok', rows: order.slice(0, LIMIT).map((h) => ({ screen_name: h, ...info[h.toLowerCase()] })) };
+})()
+"""
+
+_TRENDING_JS = r"""
+(async () => {
+  const LIMIT = __LIMIT__;
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const trendLinks = () => [...document.querySelectorAll('a[href*="/search?q="]')].filter((a) => /[?&]src=trend_click/.test(a.getAttribute('href') || ''));
+  for (let i = 0; i < 24 && !trendLinks().length; i++) {
+    if (/\/i\/flow\/login|\/login/.test(location.pathname)) return { kind: 'login' };
+    await wait(500);
+  }
+  const rows = [], seen = new Set();
+  for (const a of trendLinks()) {
+    let url;
+    try { url = new URL(a.getAttribute('href'), location.origin); } catch (e) { continue; }
+    const topic = (url.searchParams.get('q') || '').trim();
+    if (!topic || seen.has(topic.toLowerCase())) continue;
+    seen.add(topic.toLowerCase());
+    let el = a;
+    for (let i = 0; i < 6 && el.parentElement; i++) {
+      const up = el.parentElement;
+      if (up.querySelectorAll('a[href*="src=trend_click"], a[href*="src=promoted_trend_click"]').length > 1) break;
+      el = up;
+    }
+    const plain = topic.replace(/^"(.*)"$/, '$1');
+    const lines = ((el.innerText) || '').split('\n').map((x) => x.trim()).filter((x) => x && x !== plain && x !== topic && !/^\d+$/.test(x) && x !== '·');
+    rows.push({ topic: plain, query: topic, rank: rows.length + 1, context: lines.slice(0, 3).join(' · ') });
+    if (rows.length >= LIMIT) break;
+  }
+  return { kind: 'ok', rows };
+})()
+"""
 #: `search --sort` → OpenCLI `--product` (X's Top / Latest tabs).
 SEARCH_SORT = {"top": "top", "latest": "live"}
 SEARCH_HAS = ("media", "images", "videos", "links", "replies")
@@ -55,6 +169,33 @@ def _x(args, timeout: float) -> list:
     if not items:
         raise ReachError(UPSTREAM_BROKEN, "OpenCLI finished but returned no items")
     return items
+
+
+#: First path segments of X's own pages, never account handles.
+_NAV_PATHS = frozenset({"explore", "notifications", "messages", "bookmarks", "jobs", "communities", "premium",
+                        "verified-orgs", "settings", "compose", "grok", "lists", "tos", "privacy", "about",
+                        "download", "chat", "calls", "history", "follow"})
+
+
+def _page_rows(result, what: str) -> list:
+    """Rows of a page script result, or the error the page showed."""
+    kind = result.get("kind") if isinstance(result, dict) else None
+    if kind == "login":
+        raise ReachError(NEED_LOGIN, f"X sent the {what} to its login page", hint=_TWITTER_LOGIN_HINT)
+    if kind == "rate-limited":
+        raise ReachError(RATE_LIMITED, f"X rate limited the {what}")
+    rows = [r for r in (result.get("rows") if kind == "ok" else None) or [] if isinstance(r, dict)]
+    if not rows:
+        raise ContentError(UPSTREAM_BROKEN, f"The X {what} loaded but showed nothing readable")
+    return rows
+
+
+def _account_item(row: dict) -> dict:
+    handle = str(row.get("screen_name") or "")
+    name = str(row.get("name") or "").strip() or handle
+    bio = str(row.get("bio") or "").strip()
+    return make_item(title=name, url=f"https://x.com/{handle}", author=handle,
+                     text=f"{name} (@{handle})" + (f"\n{bio}" if bio else ""), raw=row)
 
 
 def _status_id(target: str) -> Optional[str]:
@@ -382,6 +523,13 @@ class TwitterChannel(Channel):
         return [{**item, "published_at": _iso(item.get("published_at"))} for item in _x(["article", arg], timeout)[:1]]
 
     def _opencli_trending(self, *, limit: int, timeout: float) -> list:
+        if opencli_page_api_available():
+            result = opencli_page_eval("twitter", "https://x.com/explore/tabs/trending",
+                                       _TRENDING_JS.replace("__LIMIT__", json.dumps(limit)),
+                                       timeout=timeout, login_hint=_TWITTER_LOGIN_HINT)
+            rows = _page_rows(result, "trending page")
+            return [make_item(title=r["topic"], url="https://x.com/search?q=" + quote(str(r.get("query") or r["topic"]), safe=""),
+                              text=r.get("context") or None, raw=r) for r in rows[:limit]]
         items = []
         for item in _x(["trending", "--limit", str(limit)], timeout)[:limit]:
             raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
@@ -402,6 +550,17 @@ class TwitterChannel(Channel):
         handle = _handle(username)
         if handle is None:
             raise ReachError(BAD_INPUT, "username must be an X handle")
+        if opencli_page_api_available():
+            script = (_ACCOUNTS_JS.replace("__LIMIT__", json.dumps(limit)).replace("__TARGET__", json.dumps(handle))
+                      .replace("__RESERVED__", json.dumps(sorted(_NOT_HANDLES | _NAV_PATHS))))
+            result = opencli_page_eval("twitter", f"https://x.com/{handle}/{command}", script,
+                                       timeout=timeout, login_hint=_TWITTER_LOGIN_HINT)
+            if isinstance(result, dict) and result.get("kind") == "missing":
+                raise ReachError(NOT_FOUND, f"X account @{handle} does not exist or is suspended")
+            if isinstance(result, dict) and result.get("kind") == "protected":
+                raise ReachError(NOT_FOUND, f"@{handle} is protected: its {command} list is not visible to this account")
+            rows = _page_rows(result, f"{command} page")
+            return [_account_item(r) for r in rows[:limit]]
         # The handle is always given: without it upstream lists the logged-in account's own.
         return [_profile_item(item) for item in _x([command, handle, "--limit", str(limit)], timeout)[:limit]]
 

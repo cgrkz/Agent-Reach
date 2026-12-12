@@ -146,8 +146,10 @@ _SEARCH_JS = r"""
     if (/blocked by network security/i.test(text)) return { kind: 'blocked' };
     if (/too many requests|whoa there, pardner/i.test(text)) return { kind: 'rate-limited' };
     if (/\/login\/?$|\/account\/login/.test(location.pathname)) return { kind: 'login' };
-    if (document.querySelector('#challenge-form, iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')
-        || /^(?:just a moment|security verification)/i.test(document.title)) return { kind: 'challenge' };
+    // Normal Reddit pages embed a reCAPTCHA frame for the login dialog, so only a
+    // challenge form or a challenge page title counts as a verification wall.
+    if (document.querySelector('#challenge-form')
+        || /just a moment|security verification|prove your humanity/i.test(document.title)) return { kind: 'challenge' };
     if (/no (?:results|posts) found|couldn.t find any results/i.test(text)) return { kind: 'ok', rows: [], empty: true };
     return { kind: 'malformed', detail: 'the search page showed no result cards', title: document.title };
   }
@@ -316,12 +318,14 @@ _SUBREDDIT_JS = r"""
   if (/blocked by network security/i.test(text)) return { kind: 'blocked' };
   if (/too many requests|whoa there, pardner/i.test(text)) return { kind: 'rate-limited' };
   if (/\/login\/?$|\/account\/login/.test(location.pathname)) return { kind: 'login' };
-  if (document.querySelector('#challenge-form, iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')
-      || /^(?:just a moment|security verification)/i.test(document.title)) return { kind: 'challenge' };
   // A missing, private or banned community renders Reddit's generic shell: no
   // community header and the site-wide title instead of the community name.
   if (!document.querySelector('shreddit-subreddit-header, shreddit-subreddit-title')
       && /^reddit\b.*heart of the internet/i.test(document.title)) return { kind: 'no-subreddit' };
+  // Normal Reddit pages embed a reCAPTCHA frame for the login dialog, so only a
+  // challenge form or a challenge page title counts as a verification wall.
+  if (document.querySelector('#challenge-form')
+      || /just a moment|security verification|prove your humanity/i.test(document.title)) return { kind: 'challenge' };
   return { kind: 'ok', rows: [], empty: true };
 })()
 """

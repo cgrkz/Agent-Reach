@@ -54,6 +54,8 @@ def li(monkeypatch):
 def x(monkeypatch):
     rec = Recorder([{"id": TWEET_ID, "author": "karpathy", "text": "t"}])
     monkeypatch.setattr(twitter, "opencli_call", rec)
+    # The OpenCLI adapter route (older OpenCLI without the Page API); page reads are tested separately.
+    monkeypatch.setattr(twitter, "opencli_page_api_available", lambda: False)
     return rec
 
 
