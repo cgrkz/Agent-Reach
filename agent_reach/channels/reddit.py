@@ -5,16 +5,60 @@ Public posts and some comments can be available through an agent's existing
 web tools without Reddit login. A blocked anonymous JSON endpoint does not
 establish a site-wide login requirement. These actions use managed browser
 sessions; request authentication only when the selected path requires it.
+
+Search and read run a small script in a Reddit page of the Agent Reach
+browser (OpenCLI's Page API). OpenCLI's own search hydrates every hit through
+`/by_id/*.json`, which Reddit's network-security filter blocks on some
+networks even for logged-in browsers, while the search page itself loads; so
+search reads the results Reddit renders on its search page. Read fetches the
+same `/comments/<id>.json` OpenCLI's read uses, keeping the post metadata
+(title, score, comment count, date) its adapter drops. When this OpenCLI has
+no Page API, both fall back to the OpenCLI adapters.
 """
 
-from agent_reach.backends.opencli import opencli_call, opencli_items
-from agent_reach.runtime.result import BAD_INPUT, UPSTREAM_BROKEN, ReachError
+import datetime as _dt
+import json
+import re
+from urllib.parse import quote, unquote, urlencode, urlsplit
+
+from agent_reach.backends.opencli import (
+    opencli_call,
+    opencli_items,
+    opencli_page_api_available,
+    opencli_page_eval,
+)
+from agent_reach.runtime.result import (
+    BAD_INPUT,
+    NEED_LOGIN,
+    NOT_FOUND,
+    PLATFORM_BLOCKED,
+    RATE_LIMITED,
+    UPSTREAM_BROKEN,
+    ReachError,
+    make_item,
+    unix_to_iso,
+)
 
 from .base import Action, Channel, Param
 
 _REDDIT_LOGIN_HINT = (
     "Ask the user to log in to reddit.com in the Agent Reach dedicated browser. Never log in on their behalf."
 )
+_SECURITY_BLOCK_HINT = (
+    "Reddit's network-security filter rejected this request. This is not an expired login; logging in again "
+    "will not help. Reddit applies the block per endpoint and network: wait and retry later. The request was not retried."
+)
+
+SEARCH_SORTS = ("relevance", "hot", "top", "new", "comments")
+SUBREDDIT_SORTS = ("hot", "new", "top", "rising", "controversial")
+COMMENT_SORTS = ("best", "top", "new", "controversial", "old", "qa")
+TIMES = ("hour", "day", "week", "month", "year", "all")
+MAX_COMMENTS = 200
+#: "Load more" pages a search may follow after the first; Reddit sends about 7 posts per page,
+#: so --limit 100 is about the most one search returns.
+_SEARCH_EXTRA_PAGES = 14
+_COMMENT_CHARS = 2000
+_SELFTEXT_CHARS = 20000
 
 
 def _reddit(args, timeout: float) -> list:
@@ -22,6 +66,389 @@ def _reddit(args, timeout: float) -> list:
     if not items:
         raise ReachError(UPSTREAM_BROKEN, "OpenCLI finished but returned no items")
     return items
+
+
+# ── page scripts (run inside a www.reddit.com page; must stay self-contained) ──
+
+# Reads the result cards Reddit server-renders on /search/ and follows the
+# page's own "load more" partials. No JSON API is called.
+_SEARCH_JS = r"""
+(async () => {
+  const LIMIT = __LIMIT__, QUERY = __QUERY__, EXTRA_PAGES = __PAGES__;
+  // Plain cards and cards with a matching-text preview carry the same fields.
+  const CARDS = '[data-testid="search-post-unit"], [data-testid="search-post-with-content-preview"]';
+  const origin = location.origin;
+  const rows = [], seen = new Set(), followed = new Set();
+  const num = (el) => { const v = Number(el && el.getAttribute('number')); return Number.isFinite(v) ? v : null; };
+  function collect(root) {
+    let units = 0;
+    for (const unit of root.querySelectorAll(CARDS)) {
+      units++;
+      if (rows.length >= LIMIT) break;
+      let ctx = {};
+      for (const el of unit.querySelectorAll('[data-faceplate-tracking-context]')) {
+        try {
+          const c = JSON.parse(el.getAttribute('data-faceplate-tracking-context'));
+          if (c && c.post && c.post.id) { ctx = c; break; }
+        } catch (e) { /* not post telemetry */ }
+      }
+      const link = unit.querySelector('a[data-testid="post-title-text"]') || unit.querySelector('a[data-testid="post-title"]')
+        || unit.querySelector('a[href*="/comments/"]');
+      const href = (link && link.getAttribute('href')) || '';
+      const m = href.match(/\/comments\/([a-z0-9]+)/i);
+      const id = String((ctx.post && ctx.post.id) || '').replace(/^t3_/, '') || (m ? m[1] : '');
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      let score = null, comments = null;
+      for (const span of unit.querySelectorAll('[data-testid="search-counter-row"] > span')) {
+        const n = span.querySelector('faceplate-number');
+        if (!n) continue;
+        if (/comment/i.test(span.textContent)) comments = num(n);
+        else if (/vote|point/i.test(span.textContent)) score = num(n);
+      }
+      const time = unit.querySelector('time[datetime]');
+      const ago = unit.querySelector('faceplate-timeago[ts]');
+      rows.push({
+        id,
+        title: (ctx.post && ctx.post.title) || (link && link.textContent.trim()) || '',
+        subreddit: (ctx.subreddit && ctx.subreddit.name) || '',
+        author: (ctx.profile && ctx.profile.name) || '',
+        url: href ? new URL(href, origin).href : '',
+        created: (time && time.getAttribute('datetime')) || (ago && ago.getAttribute('ts')) || '',
+        score,
+        comments,
+        snippet: (ctx.search && typeof ctx.search.snippet === 'string') ? ctx.search.snippet : '',
+        snippet_id: (ctx.search && typeof ctx.search.snippet_id === 'string') ? ctx.search.snippet_id : '',
+        nsfw: Boolean(ctx.post && ctx.post.nsfw),
+        spoiler: Boolean(ctx.post && ctx.post.spoiler),
+      });
+    }
+    return units;
+  }
+  function nextPage(root) {
+    for (const partial of root.querySelectorAll('faceplate-partial[src]')) {
+      let url;
+      try { url = new URL(partial.getAttribute('src'), origin); } catch (e) { continue; }
+      // Site-wide (/svc/shreddit/search/) or subreddit-scoped (/svc/shreddit/r/<sub>/search/) pages.
+      if (url.origin !== origin || !/^\/svc\/shreddit\/(?:r\/[A-Za-z0-9_]+\/)?search(?:\/|$)/.test(url.pathname)) continue;
+      if (!url.searchParams.get('cursor')) continue;
+      if (url.searchParams.has('q') && url.searchParams.get('q') !== QUERY) continue;
+      const next = url.pathname + url.search;
+      if (!followed.has(next)) return next;
+    }
+    return '';
+  }
+  const units = collect(document);
+  if (!units) {
+    const text = (document.body && (document.body.innerText || document.body.textContent)) || '';
+    if (/blocked by network security/i.test(text)) return { kind: 'blocked' };
+    if (/too many requests|whoa there, pardner/i.test(text)) return { kind: 'rate-limited' };
+    if (/\/login\/?$|\/account\/login/.test(location.pathname)) return { kind: 'login' };
+    if (document.querySelector('#challenge-form, iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')
+        || /^(?:just a moment|security verification)/i.test(document.title)) return { kind: 'challenge' };
+    if (/no (?:results|posts) found|couldn.t find any results/i.test(text)) return { kind: 'ok', rows: [], empty: true };
+    return { kind: 'malformed', detail: 'the search page showed no result cards', title: document.title };
+  }
+  let partial = '';
+  let root = document;
+  for (let page = 0; rows.length < LIMIT && page < EXTRA_PAGES; page++) {
+    const next = nextPage(root);
+    if (!next) break;
+    followed.add(next);
+    let response, text;
+    try {
+      response = await fetch(next, { credentials: 'include' });
+      text = await response.text();
+    } catch (e) { partial = 'network error'; break; }
+    if (response.status === 429) { partial = 'rate-limited'; break; }
+    if (!response.ok || /blocked by network security/i.test(text)) { partial = 'HTTP ' + response.status; break; }
+    root = new DOMParser().parseFromString(text, 'text/html');
+    if (!collect(root)) break;
+  }
+  return { kind: 'ok', rows, partial };
+})()
+"""
+
+# Same request as OpenCLI's `reddit read`, returning the fields its rows drop.
+_READ_JS = r"""
+(async () => {
+  const SORT = __SORT__, LIMIT = __LIMIT__, DEPTH = __DEPTH__;
+  const COMMENT_CHARS = __COMMENT_CHARS__, SELFTEXT_CHARS = __SELFTEXT_CHARS__;
+  let POST_ID = __POST_ID__;
+  if (!POST_ID) {
+    // Links without an id (e.g. /r/<sub>/s/<code> share links) redirect to the post page.
+    const m = location.pathname.match(/\/comments\/([a-z0-9]+)/i);
+    if (!m) return { kind: 'not-post', path: location.pathname };
+    POST_ID = m[1].toLowerCase();
+  }
+  const path = '/comments/' + POST_ID + '.json?sort=' + encodeURIComponent(SORT) + '&limit=' + LIMIT
+    + '&depth=' + DEPTH + '&raw_json=1';
+  let response, text;
+  try {
+    response = await fetch(path, { credentials: 'include' });
+    text = await response.text();
+  } catch (e) { return { kind: 'error', detail: String((e && e.message) || e) }; }
+  const status = response.status;
+  const html = /text\/html/i.test(response.headers.get('content-type') || '') || /^\s*</.test(text);
+  if (html && /blocked by network security/i.test(text)) return { kind: 'blocked', status };
+  if (status === 429) return { kind: 'rate-limited', status };
+  if (html) return { kind: 'html', status, preview: text.replace(/\s+/g, ' ').slice(0, 160) };
+  let data;
+  try { data = JSON.parse(text); } catch (e) { return { kind: 'malformed', status, detail: 'invalid JSON' }; }
+  if (!response.ok) return { kind: 'http', status, reason: (data && typeof data.reason === 'string') ? data.reason : '' };
+  const post = data && data[0] && data[0].data && data[0].data.children && data[0].data.children[0]
+    && data[0].data.children[0].data;
+  const listing = data && data[1] && data[1].data && data[1].data.children;
+  if (!post || !Array.isArray(listing)) return { kind: 'malformed', status, detail: 'unexpected listing shape' };
+  const clip = (s, n) => { s = typeof s === 'string' ? s : ''; return s.length > n ? s.slice(0, n) + ' [...]' : s; };
+  const comments = [];
+  let hidden = 0;
+  (function walk(children, depth) {
+    for (const node of children || []) {
+      if (!node || !node.data) continue;
+      if (node.kind === 'more') { hidden += Number(node.data.count) || 0; continue; }
+      if (node.kind !== 't1') continue;
+      const d = node.data;
+      comments.push({
+        id: d.id || '', parent_id: d.parent_id || '', depth,
+        author: d.author || '[deleted]',
+        score: d.score_hidden ? null : (typeof d.score === 'number' ? d.score : null),
+        created_utc: d.created_utc || 0,
+        body: clip(d.body, COMMENT_CHARS),
+        permalink: d.permalink || '',
+        stickied: Boolean(d.stickied),
+        distinguished: d.distinguished || '',
+      });
+      const replies = d.replies && d.replies.data && d.replies.data.children;
+      if (Array.isArray(replies)) walk(replies, depth + 1);
+    }
+  })(listing, 0);
+  return {
+    kind: 'ok',
+    post: {
+      id: post.id || POST_ID,
+      title: post.title || '',
+      author: post.author || '[deleted]',
+      subreddit: post.subreddit_name_prefixed || (post.subreddit ? 'r/' + post.subreddit : ''),
+      score: typeof post.score === 'number' ? post.score : null,
+      upvote_ratio: typeof post.upvote_ratio === 'number' ? post.upvote_ratio : null,
+      num_comments: typeof post.num_comments === 'number' ? post.num_comments : null,
+      created_utc: post.created_utc || 0,
+      permalink: post.permalink || '',
+      selftext: clip(post.selftext, SELFTEXT_CHARS),
+      link_url: post.is_self ? '' : (post.url_overridden_by_dest || post.url || ''),
+      post_hint: post.post_hint || '',
+      flair: post.link_flair_text || '',
+      nsfw: Boolean(post.over_18),
+      spoiler: Boolean(post.spoiler),
+      locked: Boolean(post.locked),
+      removed: post.removed_by_category || '',
+    },
+    comments,
+    hidden,
+  };
+})()
+"""
+
+
+def _fill(template: str, **values) -> str:
+    for key, value in values.items():
+        template = template.replace(f"__{key.upper()}__", json.dumps(value))
+    return template
+
+
+# ── shaping ──
+
+
+def _iso(value) -> str | None:
+    """Reddit page timestamps ("2026-12-12T07:43:15.771000+0000", "...Z") or unix seconds to UTC ISO."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return unix_to_iso(value)
+    text = str(value or "").strip()
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?", text)
+    if not m:
+        return None
+    zone = (m.group(2) or "Z").replace("Z", "+00:00")
+    if re.fullmatch(r"[+-]\d{4}", zone):
+        zone = zone[:3] + ":" + zone[3:]
+    try:
+        moment = _dt.datetime.fromisoformat(m.group(1) + zone)
+    except ValueError:
+        return None
+    return moment.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _meta_line(subreddit: str, author: str, score, comments) -> str:
+    sub = str(subreddit or "")
+    parts = [sub if sub.startswith("r/") or not sub else "r/" + sub]
+    if author:
+        parts.append("u/" + author)
+    if _count(score) is not None:
+        parts.append(f"{score} points")
+    if _count(comments) is not None:
+        parts.append(f"{comments} comments")
+    return " · ".join(p for p in parts if p)
+
+
+def _post_item(row: dict) -> dict:
+    """One post from a search card, an OpenCLI search/subreddit row, or a read result."""
+    score = _count(row.get("score", row.get("upvotes")))
+    comments = _count(row.get("num_comments", row.get("comments")))
+    body = str(row.get("selftext") or "").strip()
+    snippet = str(row.get("snippet") or "").strip()
+    if not body and snippet:
+        # Search cards quote the matching text: the post's own, or a comment's.
+        body = ("Matching comment: " if str(row.get("snippet_id") or "").startswith("t1_") else "") + snippet
+    link = str(row.get("url_overridden_by_dest") or row.get("link_url") or "").strip()
+    meta = _meta_line(row.get("subreddit", ""), str(row.get("author") or ""), score, comments)
+    created = row.get("created_utc") or row.get("created")
+    raw = {**row, "score": score, "num_comments": comments}
+    return make_item(
+        title=row.get("title") or None,
+        url=row.get("url") or None,
+        author=row.get("author") or None,
+        published_at=_iso(created),
+        text="\n\n".join(p for p in (meta, body, link if link not in body else "") if p) or None,
+        raw=raw,
+    )
+
+
+def pick_comments(comments: list, limit: int) -> list:
+    """Up to `limit` comments, shallower ones first, kept in thread order.
+
+    A reply is only taken once every comment above its depth is in, so each
+    kept reply's parent is kept too and the result spans as many threads as fit.
+    """
+    chosen = set(sorted(range(len(comments)), key=lambda i: (comments[i].get("depth", 0), i))[:max(0, limit)])
+    return [c for i, c in enumerate(comments) if i in chosen]
+
+
+def _comment_text(c: dict) -> str:
+    pad = "  " * int(c.get("depth") or 0)
+    score = f" ({c['score']} points)" if _count(c.get("score")) is not None else ""
+    lines = (str(c.get("body") or "").strip() or "[no text]").splitlines()
+    out = [f"{pad}@{c.get('author') or '[deleted]'}{score}: {lines[0]}"]
+    out += [f"{pad}  {line}" if line.strip() else "" for line in lines[1:]]
+    return "\n".join(out)
+
+
+def read_item(result: dict, *, comments: int, sort: str) -> dict:
+    """The unified read item: post fields plus up to `comments` comments rendered into `text`."""
+    post = dict(result.get("post") or {})
+    every = [c for c in result.get("comments") or [] if isinstance(c, dict)]
+    shown = pick_comments(every, comments)
+    permalink = str(post.get("permalink") or "")
+    post["url"] = "https://www.reddit.com" + permalink if permalink.startswith("/") else None
+    item = _post_item(post)
+    total = _count(post.get("num_comments"))
+    parts = [str(post.get("title") or "")]
+    if item["text"]:
+        parts.append(item["text"])
+    if shown:
+        of = f" of {total}" if total is not None else ""
+        parts.append(f"--- {len(shown)}{of} comments, sorted by {sort} ---")
+        parts.extend(_comment_text(c) for c in shown)
+    missing = []
+    if len(every) > len(shown):
+        missing.append(f"{len(every) - len(shown)} cut by --comments {comments} (max {MAX_COMMENTS})")
+    if total is not None and total > len(every):
+        missing.append(f"{total - len(every)} not returned by Reddit (deleted, removed or nested deeper)")
+    if missing:
+        parts.append(f"[comments not shown: {'; '.join(missing)}]")
+    item["text"] = "\n\n".join(p for p in parts if p).strip() or None
+    item["raw"] = {**item["raw"], "comment_sort": sort, "comments_shown": len(shown),
+                   "comments_loaded": len(every), "comments_hidden": result.get("hidden", 0), "comments": shown}
+    return item
+
+
+def read_target(target: str) -> tuple:
+    """(post id or None, www.reddit.com page to open) for a post link, redd.it link, t3_ fullname or bare id.
+
+    Share links (/r/<sub>/s/<code>) carry no post id and give None: the
+    browser follows them and the page script reads the id from where it
+    lands. Only www.reddit.com pages are ever opened.
+    """
+    t = str(target).strip()
+    m = re.fullmatch(r"(?:t3_)?([a-z0-9]{2,12})", t, re.I)
+    if m:
+        pid = m.group(1).lower()
+        return pid, f"https://www.reddit.com/comments/{pid}/"
+    try:
+        parts = urlsplit(t if "://" in t else "https://" + t)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        parts, host = None, ""
+    path = [p for p in (parts.path if parts else "").split("/") if p]
+    pid = None
+    if host == "redd.it" and len(path) == 1:
+        pid = path[0]
+    elif (host == "reddit.com" or host.endswith(".reddit.com")) and "comments" in path:
+        i = path.index("comments")
+        pid = path[i + 1] if i + 1 < len(path) else ""
+    elif host == "reddit.com" or host.endswith(".reddit.com"):
+        if len(path) == 4 and path[0] in ("r", "u", "user") and path[2] == "s":
+            return None, "https://www.reddit.com/" + "/".join(quote(unquote(p), safe="") for p in path) + "/"
+        raise ReachError(BAD_INPUT, "not a Reddit post link; for a subreddit's posts use "
+                         "`agent-reach reddit subreddit NAME`")
+    if pid and re.fullmatch(r"[a-z0-9]{2,12}", pid, re.I):
+        return pid.lower(), f"https://www.reddit.com/comments/{pid.lower()}/"
+    raise ReachError(BAD_INPUT, "target must be a reddit.com post link, a redd.it link or a post id")
+
+
+def _page_error(result, what: str) -> ReachError:
+    kind = result.get("kind") if isinstance(result, dict) else None
+    if kind == "blocked":
+        return ReachError(UPSTREAM_BROKEN, f"Reddit blocked the {what} with its \"blocked by network security\" page",
+                          hint=_SECURITY_BLOCK_HINT)
+    if kind == "rate-limited":
+        return ReachError(RATE_LIMITED, f"Reddit rate limited the {what} (HTTP 429)")
+    if kind == "login":
+        return ReachError(NEED_LOGIN, f"Reddit sent the {what} to its login page", hint=_REDDIT_LOGIN_HINT)
+    if kind == "challenge":
+        return ReachError(PLATFORM_BLOCKED, f"Reddit showed a verification challenge instead of the {what}")
+    if kind == "html":
+        status = result.get("status")
+        if re.search(r"log\s*in|sign\s*in", str(result.get("preview", "")), re.I):
+            return ReachError(NEED_LOGIN, f"Reddit answered the {what} with a login page (HTTP {status})",
+                              hint=_REDDIT_LOGIN_HINT)
+        return ReachError(UPSTREAM_BROKEN, f"Reddit answered the {what} with an HTML page instead of data (HTTP {status})")
+    if kind == "not-post":
+        return ReachError(UPSTREAM_BROKEN, "This Reddit link did not open a post page")
+    if kind == "http":
+        status, reason = result.get("status"), result.get("reason") or ""
+        detail = f"HTTP {status}" + (f": {reason}" if reason else "")
+        if status in (403, 404):
+            return ReachError(NOT_FOUND, f"Reddit post is not accessible ({detail})")
+        return ReachError(UPSTREAM_BROKEN, f"Reddit {what} failed ({detail})")
+    detail = result.get("detail") if isinstance(result, dict) else None
+    return ReachError(UPSTREAM_BROKEN, f"Reddit {what} returned an unexpected page" + (f": {detail}" if detail else ""))
+
+
+def _search_url(query: str, sort: str, time: str, subreddit: str) -> str:
+    params = {"q": query, "type": "posts", "sort": sort, "t": time}
+    base = "https://www.reddit.com"
+    if subreddit:
+        base += "/r/" + quote(subreddit, safe="")
+        params["restrict_sr"] = "1"
+    return f"{base}/search/?{urlencode(params)}"
+
+
+def _subreddit_name(value: str) -> str:
+    name = str(value or "").strip().removeprefix("/").removeprefix("r/")
+    if name and not re.fullmatch(r"[A-Za-z0-9_]{2,21}", name):
+        raise ReachError(BAD_INPUT, "subreddit must be a subreddit name like python (without r/)")
+    return name
+
+
+def _choice(params: dict, key: str, allowed: tuple) -> None:
+    value = str(params.get(key) or "").strip().lower()
+    if value not in allowed:
+        raise ReachError(BAD_INPUT, f"{key} must be one of: {', '.join(allowed)}")
+    params[key] = value
 
 
 class RedditChannel(Channel):
@@ -41,10 +468,14 @@ class RedditChannel(Channel):
     actions = (
         Action(
             "search",
-            "Search public posts first; --backend opencli uses site search",
+            "Search posts with Reddit's own search in the Agent Reach browser; public web search only before "
+            "Reddit is added or when site search fails",
             (
                 Param("query", "what to search for"),
                 Param("limit", "max results", required=False, type=int, default=5),
+                Param("sort", "relevance, hot, top, new or comments", required=False, default="relevance"),
+                Param("time", "hour, day, week, month, year or all", required=False, default="all"),
+                Param("subreddit", "only search this subreddit (name without r/)", required=False, default=""),
             ),
             (("opencli", "_opencli_search"),),
             live_test={"query": "python", "limit": 2},
@@ -52,17 +483,24 @@ class RedditChannel(Channel):
         ),
         Action(
             "read",
-            "Read public page text first; --backend opencli requests the post and top comments",
-            (Param("target", "post link or id"),),
+            "Read public page text first; --backend opencli requests the post and its comments",
+            (
+                Param("target", "post link or id"),
+                Param("comments", f"max comments, 1-{MAX_COMMENTS}", required=False, type=int, default=50),
+                Param("sort", "comment order: best, top, new, controversial, old or qa", required=False, default="best"),
+            ),
             (("opencli", "_opencli_read"),),
             public_web=("reddit.com/r/", "redd.it/"),
         ),
         Action(
             "subreddit",
-            "Latest posts in a subreddit",
+            "Posts in a subreddit (hot by default)",
             (
                 Param("name", "subreddit name without r/, e.g. python"),
                 Param("limit", "max posts", required=False, type=int, default=5),
+                Param("sort", "hot, new, top, rising or controversial", required=False, default="hot"),
+                Param("time", "for top/controversial: hour, day, week, month, year or all", required=False,
+                      default="all"),
             ),
             (("opencli", "_opencli_subreddit"),),
             live_test={"name": "python", "limit": 2},
@@ -74,23 +512,74 @@ class RedditChannel(Channel):
 
         return host_matches(url, "reddit.com", "redd.it")
 
+    def validate_params(self, action: str, params: dict) -> None:
+        if action == "search":
+            _choice(params, "sort", SEARCH_SORTS)
+            _choice(params, "time", TIMES)
+            params["subreddit"] = _subreddit_name(params.get("subreddit", ""))
+        elif action == "read":
+            if not 1 <= params["comments"] <= MAX_COMMENTS:
+                raise ReachError(BAD_INPUT, f"comments must be from 1 to {MAX_COMMENTS}")
+            _choice(params, "sort", COMMENT_SORTS)
+        elif action == "subreddit":
+            _choice(params, "sort", SUBREDDIT_SORTS)
+            _choice(params, "time", TIMES)
+            if not _subreddit_name(params["name"]):
+                raise ReachError(BAD_INPUT, "missing subreddit name")
+
     # ── unified entry backends ──
 
-    def _opencli_search(self, *, query: str, limit: int, timeout: float) -> list:
-        return _reddit(["search", query, "--limit", str(limit)], timeout)[:limit]
+    def _opencli_search(self, *, query: str, limit: int, timeout: float, sort: str = "relevance",
+                        time: str = "all", subreddit: str = "") -> list:
+        if not opencli_page_api_available():
+            args = ["search", query, "--limit", str(limit), "--sort", sort, "--time", time]
+            if subreddit:
+                args += ["--subreddit", subreddit]
+            return [_post_item(i["raw"]) for i in _reddit(args, timeout)][:limit]
+        script = _fill(_SEARCH_JS, limit=limit, query=query, pages=_SEARCH_EXTRA_PAGES)
+        result = opencli_page_eval("reddit", _search_url(query, sort, time, subreddit), script,
+                                   timeout=timeout, login_hint=_REDDIT_LOGIN_HINT)
+        if not isinstance(result, dict) or result.get("kind") != "ok":
+            raise _page_error(result, "search page")
+        rows = [r for r in result.get("rows") or [] if isinstance(r, dict)]
+        if not rows:
+            if result.get("empty"):
+                raise ReachError(NOT_FOUND, "Reddit search found no posts for this query")
+            raise ReachError(UPSTREAM_BROKEN, "Reddit's search page returned no readable results")
+        return [_post_item(r) for r in rows[:limit]]
 
+    def _opencli_read(self, *, target: str, timeout: float, comments: int = 50, sort: str = "best") -> list:
+        pid, page = read_target(target)
+        if not opencli_page_api_available():
+            return self._adapter_read(pid or str(target).strip(), comments, sort, timeout)
+        script = _fill(_READ_JS, post_id=pid, sort=sort, limit=min(500, max(100, comments * 3)), depth=6,
+                       comment_chars=_COMMENT_CHARS, selftext_chars=_SELFTEXT_CHARS)
+        result = opencli_page_eval("reddit", page, script, timeout=timeout, login_hint=_REDDIT_LOGIN_HINT)
+        if not isinstance(result, dict) or result.get("kind") != "ok":
+            raise _page_error(result, "post request")
+        return [read_item(result, comments=comments, sort=sort)]
 
-    def _opencli_read(self, *, target: str, timeout: float) -> list:
-        t = str(target).strip()
-        if not (self.can_handle(t) or t.isalnum()):
-            raise ReachError(BAD_INPUT, "target must be a reddit.com post link or post id")
-        items = _reddit(["read", t, "--limit", "20"], timeout)
-        post, comments = items[0], items[1:]
-        if comments:
-            lines = [post["text"] or ""] + [f"\n@{c['author'] or ''}: {c['text'] or ''}" for c in comments]
-            post["text"] = "\n".join(lines).strip()
-            post["raw"] = {"post": post["raw"], "comments": [c["raw"] for c in comments]}
-        return [post]
+    def _adapter_read(self, pid: str, comments: int, sort: str, timeout: float) -> list:
+        """OpenCLI's own read; its rows carry no comment count or dates."""
+        rows = [i["raw"] for i in _reddit(["read", pid, "--sort", sort, "--limit", str(comments),
+                                            "--depth", "3", "--replies", "10"], timeout)]
+        post = rows[0] if isinstance(rows[0], dict) else {}
+        title, _, rest = str(post.get("text") or "").partition("\n")
+        listed = []
+        for r in rows[1:]:
+            level = re.fullmatch(r"L(\d+)", str(r.get("type") or "")) if isinstance(r, dict) else None
+            if level and r.get("author"):  # skips "[+N more replies]" stubs and notices
+                listed.append({"author": r["author"], "score": r.get("score"), "depth": int(level.group(1)),
+                               "body": re.sub(r"(?m)^ *> ?", "", str(r.get("text") or "")).strip()})
+        result = {"post": {"id": pid, "title": title.strip(), "author": post.get("author") or "",
+                           "score": post.get("score"), "selftext": rest.strip(),
+                           "permalink": f"/comments/{pid}/" if re.fullmatch(r"[a-z0-9]+", pid) else ""},
+                  "comments": listed}
+        return [read_item(result, comments=comments, sort=sort)]
 
-    def _opencli_subreddit(self, *, name: str, limit: int, timeout: float) -> list:
-        return _reddit(["subreddit", name.removeprefix("r/"), "--limit", str(limit)], timeout)[:limit]
+    def _opencli_subreddit(self, *, name: str, limit: int, timeout: float, sort: str = "hot",
+                           time: str = "all") -> list:
+        args = ["subreddit", _subreddit_name(name), "--sort", sort, "--limit", str(limit)]
+        if sort in ("top", "controversial"):
+            args += ["--time", time]
+        return [_post_item(i["raw"]) for i in _reddit(args, timeout)][:limit]
