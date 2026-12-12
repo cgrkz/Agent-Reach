@@ -28,7 +28,9 @@ from .result import (
 )
 
 DEFAULT_TIMEOUT = 30.0
-BROWSER_SEARCH_INTERVAL = 10.0
+#: Seconds between the starts of two searches on one site (same account).
+#: AGENT_REACH_SEARCH_INTERVAL overrides it (seconds, 0 or more).
+BROWSER_SEARCH_INTERVAL = 5.0
 BACKEND_PAUSE_SECONDS = {TIMEOUT: 60, UPSTREAM_BROKEN: 120, NEED_SETUP: 60}
 RATE_LIMIT_SECONDS = 3600
 #: Site-tool failures after which a declared public-web route is still tried.
@@ -138,6 +140,17 @@ def _remember(channel: Channel, action: str, backend: str, error: Optional[Reach
     state.mutate(change)
 
 
+def _search_interval() -> float:
+    import os
+
+    raw = os.environ.get("AGENT_REACH_SEARCH_INTERVAL", "").strip()
+    try:
+        value = float(raw) if raw else BROWSER_SEARCH_INTERVAL
+    except ValueError:
+        return BROWSER_SEARCH_INTERVAL
+    return value if value >= 0 else BROWSER_SEARCH_INTERVAL
+
+
 def _pace_browser(channel: str, action: str, clock: Clock) -> None:
     if action not in {"search", "jobs"}:
         return
@@ -146,7 +159,7 @@ def _pace_browser(channel: str, action: str, clock: Clock) -> None:
     with wait_lock(f"pace:{channel}", wait=max(0.0, clock.remaining())):
         last = state.load().get("request_starts", {}).get(channel)
         age = max(0, time.time() - last) if isinstance(last, (int, float)) else state.age_seconds(last)
-        wait = BROWSER_SEARCH_INTERVAL - age
+        wait = _search_interval() - age
         if wait > 0:
             if wait >= clock.remaining():
                 raise ReachError(TIMEOUT, "Search pacing exceeds the remaining timeout; retry later")

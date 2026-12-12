@@ -13,7 +13,7 @@ OPENCLI_EXTENSION_URL = (
 )
 
 
-def _opencli_error(text: str, login_hint: str):
+def _opencli_error(text: str, login_hint: str, site: str = ""):
     """Turn OpenCLI's YAML error block (printed even with -f json) into a ReachError.
 
     OpenCLI's own `message` and `help` are passed through unchanged. The code only
@@ -26,6 +26,7 @@ def _opencli_error(text: str, login_hint: str):
     import yaml
 
     from agent_reach.runtime.result import (
+        BAD_INPUT,
         NEED_LOGIN,
         NOT_FOUND,
         PLATFORM_BLOCKED,
@@ -49,7 +50,14 @@ def _opencli_error(text: str, login_hint: str):
         return ReachError(PLATFORM_BLOCKED, message, hint=upstream_hint)
     if code in {"RATE_LIMITED", "RATE_LIMIT"} or any(w in low for w in ("http 429", "too many requests", "访问过于频繁")):
         return ReachError(RATE_LIMITED, message)
-    if code == "NOT_FOUND" or (code == "EMPTY_RESULT" and re.search(r"\bHTTP (?:404|410)\b", message, re.I)):
+    if code in {"ARGUMENT", "USAGE", "BAD_INPUT"}:
+        # OpenCLI rejected the input itself (e.g. "username must be a valid Twitter/X handle").
+        return ReachError(BAD_INPUT, message, hint=upstream_hint)
+    if code == "NOT_FOUND" or (code == "EMPTY_RESULT" and (
+            re.search(r"\bHTTP (?:404|410)\b", message, re.I)
+            # X says "User @name not found" only after a logged-in lookup; other
+            # sites (Instagram) also say "not found" when the login is missing.
+            or (site == "twitter" and re.search(r"\bnot found\b", upstream_hint or "", re.I)))):
         # EMPTY_RESULT is OpenCLI's "no data / not found" exit; with the site's own
         # 404 it is a definitive answer, not a broken tool (e.g. Reddit
         # "post ... is not accessible (HTTP 404)"). A bare 404 under another code
@@ -73,13 +81,13 @@ def opencli_call(site: str, args, *, timeout: float, login_hint: str = ""):
     try:
         out = run_cmd(argv, timeout=timeout, env=env)
     except CommandFailed as exc:
-        raise _opencli_error(exc.stdout or exc.stderr, login_hint) from None
+        raise _opencli_error(exc.stdout or exc.stderr, login_hint, site) from None
     try:
         data = json.loads(out)
     except ValueError:
-        raise _opencli_error(out, login_hint) from None
+        raise _opencli_error(out, login_hint, site) from None
     if isinstance(data, dict) and data.get("ok") is False:
-        raise _opencli_error(out, login_hint)
+        raise _opencli_error(out, login_hint, site)
     from agent_reach.runtime import browser
     browser.save_session()
     return data
@@ -151,14 +159,14 @@ def opencli_page_eval(site: str, url: str, script: str, *, timeout: float, login
     try:
         out = run_cmd(cmd, timeout=timeout, env=env, label="opencli", input_data=script)
     except CommandFailed as exc:
-        raise _opencli_error(exc.stdout or exc.stderr, login_hint) from None
+        raise _opencli_error(exc.stdout or exc.stderr, login_hint, site) from None
     try:
         data = json.loads(out)
     except ValueError:
-        raise _opencli_error(out, login_hint) from None
+        raise _opencli_error(out, login_hint, site) from None
     if not isinstance(data, dict) or data.get("ok") is not True:
         # JSON is YAML, so the runner's error object goes through the same mapping as adapters'.
-        raise _opencli_error(json.dumps(data if isinstance(data, dict) else {"ok": False}), login_hint)
+        raise _opencli_error(json.dumps(data if isinstance(data, dict) else {"ok": False}), login_hint, site)
     from agent_reach.runtime import browser
     browser.save_session()
     return data.get("data")

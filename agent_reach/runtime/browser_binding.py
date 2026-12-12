@@ -40,8 +40,37 @@ def environment(channel: str):
     if not bridge.require_compatible():
         raise ReachError(NEED_SETUP, "The dedicated browser Bridge disconnected; reopen the Reach browser")
     browser.touch()
-    return {"OPENCLI_PROFILE": profile, "OPENCLI_WINDOW": "background",
-            "OPENCLI_CDP_ENDPOINT": "", "OPENCLI_CDP_TARGET": ""}
+    env = {"OPENCLI_PROFILE": profile, "OPENCLI_WINDOW": "background",
+           "OPENCLI_CDP_ENDPOINT": "", "OPENCLI_CDP_TARGET": ""}
+    slots = warm_tab_slots(channel)
+    if slots:
+        env["OPENCLI_SITE_SLOTS"] = slots
+    return env
+
+
+#: Sites whose OpenCLI commands reuse one warm tab instead of opening and
+#: loading a new one per call (OpenCLI site slots). Measured on X: profile
+#: 5.6s -> 3.5s, user posts 3.4s -> 1.6s once the tab is warm. One slot only:
+#: OpenCLI renders just the active tab, and one tab per site keeps the access
+#: pattern of a single signed-in user. Calls beyond it queue inside OpenCLI.
+WARM_TAB_SITES = frozenset({"twitter", "reddit", "linkedin"})
+
+
+def warm_tab_slots(channel: str) -> str:
+    """OPENCLI_SITE_SLOTS for one call; "" leaves OpenCLI's default (a new tab each call).
+
+    A pool the user configured in OPENCLI_SITE_SLOTS wins; AGENT_REACH_WARM_TABS=0 turns this off.
+    """
+    import os
+
+    own = os.environ.get("OPENCLI_SITE_SLOTS", "").strip()
+    if os.environ.get("AGENT_REACH_WARM_TABS", "").strip().lower() in {"0", "false", "off", "no"}:
+        return own
+    if channel not in WARM_TAB_SITES:
+        return own
+    if any(entry.strip() == channel or entry.strip().startswith(channel + ":") for entry in own.split(",")):
+        return own
+    return ",".join(p for p in (own, f"{channel}:1") if p)
 
 
 # One OS file lock per name: nonblocking `execution_lock`, or `wait_lock` that

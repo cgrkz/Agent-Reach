@@ -59,6 +59,8 @@ MAX_COMMENTS = 200
 _SEARCH_EXTRA_PAGES = 14
 _COMMENT_CHARS = 2000
 _SELFTEXT_CHARS = 20000
+#: Body text kept per post in a subreddit listing; `read` returns the full post.
+_LISTING_TEXT_CHARS = 2000
 
 
 def _reddit(args, timeout: float) -> list:
@@ -250,6 +252,80 @@ _READ_JS = r"""
 })()
 """
 
+# Runs on the subreddit's own listing page (/r/<name>/[<sort>/]). Reddit blocks
+# its /hot.json, /new.json and /rising.json listings on some networks even for a
+# logged-in browser, while /r/<name>.json (hot) and /top.json still answer from
+# the page. So: the listing JSON where it answers, else the posts the page
+# itself rendered. No request is made that the page would not make anyway.
+_SUBREDDIT_JS = r"""
+(async () => {
+  const LIMIT = __LIMIT__, NAME = __NAME__, SORT = __SORT__, TIME = __TIME__, CHARS = __CHARS__;
+  const origin = location.origin;
+  const rows = [], seen = new Set();
+  const int = (v) => { const n = Number(v); return v !== null && v !== '' && Number.isFinite(n) ? Math.trunc(n) : null; };
+  const clip = (s) => String(s || '').trim().slice(0, CHARS);
+  async function fromListing() {
+    const path = SORT === 'hot' ? `/r/${NAME}.json` : (SORT === 'top' ? `/r/${NAME}/top.json` : '');
+    if (!path) return;
+    const q = new URLSearchParams({ limit: String(Math.min(100, LIMIT)), raw_json: '1' });
+    if (SORT === 'top') q.set('t', TIME);
+    let data;
+    try {
+      const r = await fetch(`${path}?${q}`, { credentials: 'include', headers: { accept: 'application/json' } });
+      if (!r.ok) return;
+      data = await r.json();
+    } catch (e) { return; }
+    for (const child of (data && data.data && data.data.children) || []) {
+      const p = child && child.data;
+      if (!p || !p.id || seen.has(p.id) || rows.length >= LIMIT) continue;
+      seen.add(p.id);
+      rows.push({
+        id: p.id, title: p.title || '', subreddit: p.subreddit || NAME, author: p.author || '',
+        url: p.permalink ? origin + p.permalink : '', created_utc: p.created_utc || 0,
+        score: int(p.score), num_comments: int(p.num_comments), selftext: clip(p.selftext),
+        link_url: p.is_self ? '' : (p.url_overridden_by_dest || ''), flair: p.link_flair_text || '',
+        stickied: Boolean(p.stickied), nsfw: Boolean(p.over_18),
+      });
+    }
+  }
+  function fromPage() {
+    for (const card of document.querySelectorAll('shreddit-post')) {
+      if (rows.length >= LIMIT) break;
+      const permalink = card.getAttribute('permalink') || '';
+      const m = permalink.match(/\/comments\/([a-z0-9]+)/i);
+      const id = String(card.getAttribute('id') || '').replace(/^t3_/, '') || (m ? m[1] : '');
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const url = permalink ? new URL(permalink, origin).href : '';
+      const href = card.getAttribute('content-href') || '';
+      const body = card.querySelector('[slot="text-body"]');
+      rows.push({
+        id, title: card.getAttribute('post-title') || '', subreddit: card.getAttribute('subreddit-name') || NAME,
+        author: card.getAttribute('author') || '', url, created: card.getAttribute('created-timestamp') || '',
+        score: int(card.getAttribute('score')), num_comments: int(card.getAttribute('comment-count')),
+        selftext: body ? clip(body.innerText || body.textContent) : '',
+        link_url: href && !/\/comments\//.test(href) ? href : '',
+        stickied: card.hasAttribute('stickied'), nsfw: card.hasAttribute('nsfw'),
+      });
+    }
+  }
+  await fromListing();
+  if (rows.length < LIMIT) fromPage();
+  if (rows.length) return { kind: 'ok', rows };
+  const text = (document.body && (document.body.innerText || document.body.textContent)) || '';
+  if (/blocked by network security/i.test(text)) return { kind: 'blocked' };
+  if (/too many requests|whoa there, pardner/i.test(text)) return { kind: 'rate-limited' };
+  if (/\/login\/?$|\/account\/login/.test(location.pathname)) return { kind: 'login' };
+  if (document.querySelector('#challenge-form, iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')
+      || /^(?:just a moment|security verification)/i.test(document.title)) return { kind: 'challenge' };
+  // A missing, private or banned community renders Reddit's generic shell: no
+  // community header and the site-wide title instead of the community name.
+  if (!document.querySelector('shreddit-subreddit-header, shreddit-subreddit-title')
+      && /^reddit\b.*heart of the internet/i.test(document.title)) return { kind: 'no-subreddit' };
+  return { kind: 'ok', rows: [], empty: true };
+})()
+"""
+
 
 def _fill(template: str, **values) -> str:
     for key, value in values.items():
@@ -437,6 +513,11 @@ def _search_url(query: str, sort: str, time: str, subreddit: str) -> str:
     return f"{base}/search/?{urlencode(params)}"
 
 
+def _subreddit_url(name: str, sort: str, time: str) -> str:
+    url = f"https://www.reddit.com/r/{quote(name, safe='')}/" + ("" if sort == "hot" else f"{sort}/")
+    return url + (f"?{urlencode({'t': time})}" if sort in ("top", "controversial") else "")
+
+
 def _subreddit_name(value: str) -> str:
     name = str(value or "").strip().removeprefix("/").removeprefix("r/")
     if name and not re.fullmatch(r"[A-Za-z0-9_]{2,21}", name):
@@ -579,7 +660,20 @@ class RedditChannel(Channel):
 
     def _opencli_subreddit(self, *, name: str, limit: int, timeout: float, sort: str = "hot",
                            time: str = "all") -> list:
-        args = ["subreddit", _subreddit_name(name), "--sort", sort, "--limit", str(limit)]
-        if sort in ("top", "controversial"):
-            args += ["--time", time]
-        return [_post_item(i["raw"]) for i in _reddit(args, timeout)][:limit]
+        sub = _subreddit_name(name)
+        if not opencli_page_api_available():
+            args = ["subreddit", sub, "--sort", sort, "--limit", str(limit)]
+            if sort in ("top", "controversial"):
+                args += ["--time", time]
+            return [_post_item(i["raw"]) for i in _reddit(args, timeout)][:limit]
+        script = _fill(_SUBREDDIT_JS, limit=limit, name=sub, sort=sort, time=time, chars=_LISTING_TEXT_CHARS)
+        result = opencli_page_eval("reddit", _subreddit_url(sub, sort, time), script,
+                                   timeout=timeout, login_hint=_REDDIT_LOGIN_HINT)
+        if isinstance(result, dict) and result.get("kind") == "no-subreddit":
+            raise ReachError(NOT_FOUND, f"r/{sub} was not found: it does not exist, or is private or banned")
+        if not isinstance(result, dict) or result.get("kind") != "ok":
+            raise _page_error(result, "subreddit page")
+        rows = [r for r in result.get("rows") or [] if isinstance(r, dict)]
+        if not rows:
+            raise ReachError(NOT_FOUND, f"r/{sub} has no posts in its {sort} listing")
+        return [_post_item(r) for r in rows[:limit]]

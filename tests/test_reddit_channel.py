@@ -371,6 +371,7 @@ def test_read_without_page_api_uses_the_opencli_adapter(monkeypatch):
 
 def test_subreddit_fills_text_score_and_comment_count(monkeypatch):
     from agent_reach.channels import reddit
+    monkeypatch.setattr(reddit, "opencli_page_api_available", lambda: False)
     call = Mock(return_value={"ok": True, "data": [
         {"id": "a", "title": "Text post", "subreddit": "r/ClaudeAI", "author": "x", "upvotes": 113, "comments": 31,
          "url": "https://www.reddit.com/r/ClaudeAI/comments/a/t/", "created_utc": 1797033373,
@@ -389,10 +390,65 @@ def test_subreddit_fills_text_score_and_comment_count(monkeypatch):
 
 def test_subreddit_top_passes_time_window(monkeypatch):
     from agent_reach.channels import reddit
+    monkeypatch.setattr(reddit, "opencli_page_api_available", lambda: False)
     call = Mock(return_value={"ok": True, "data": [{"id": "a", "title": "t", "url": "u"}]})
     monkeypatch.setattr(reddit, "opencli_call", call)
     RedditChannel()._opencli_subreddit(name="python", limit=3, timeout=30, sort="top", time="week")
     assert call.call_args.args[1][-2:] == ["--time", "week"]
+
+
+def test_subreddit_reads_the_community_page_not_the_blocked_listing(monkeypatch):
+    calls = _page(monkeypatch, {"kind": "ok", "rows": [
+        {"id": "a", "title": "Text post", "subreddit": "ClaudeAI", "author": "x", "score": 113, "num_comments": 31,
+         "url": "https://www.reddit.com/r/ClaudeAI/comments/a/t/", "created": "2026-12-12T02:34:04.260000+0000",
+         "selftext": "Back in August...", "link_url": ""},
+        {"id": "b", "title": "Link post", "subreddit": "ClaudeAI", "author": "y", "score": 9, "num_comments": 2,
+         "url": "https://www.reddit.com/r/ClaudeAI/comments/b/t/", "created_utc": 1797033373,
+         "selftext": "", "link_url": "https://example.com/x"},
+    ]})
+    text_post, link_post = RedditChannel()._opencli_subreddit(name="r/ClaudeAI", limit=5, timeout=30, sort="new")
+    assert calls[0]["url"] == "https://www.reddit.com/r/ClaudeAI/new/"
+    assert '"ClaudeAI"' in calls[0]["script"] and '"new"' in calls[0]["script"]
+    assert text_post["text"] == "r/ClaudeAI · u/x · 113 points · 31 comments\n\nBack in August..."
+    assert text_post["published_at"] == "2026-12-12T02:34:04Z"
+    assert (text_post["raw"]["score"], text_post["raw"]["num_comments"]) == (113, 31)
+    assert link_post["text"].endswith("\n\nhttps://example.com/x")
+
+
+@pytest.mark.parametrize("sort,time,url", [
+    ("hot", "all", "https://www.reddit.com/r/python/"),
+    ("top", "week", "https://www.reddit.com/r/python/top/?t=week"),
+    ("controversial", "day", "https://www.reddit.com/r/python/controversial/?t=day"),
+    ("rising", "week", "https://www.reddit.com/r/python/rising/"),
+])
+def test_subreddit_page_url_per_sort(monkeypatch, sort, time, url):
+    calls = _page(monkeypatch, {"kind": "ok", "rows": [{"id": "a", "title": "t", "url": "u"}]})
+    RedditChannel()._opencli_subreddit(name="python", limit=3, timeout=30, sort=sort, time=time)
+    assert calls[0]["url"] == url
+
+
+def test_missing_subreddit_is_not_found_and_final(monkeypatch):
+    from agent_reach.runtime.dispatch import run_action
+    _page(monkeypatch, {"kind": "no-subreddit"})
+    out = run_action(RedditChannel(), "subreddit", {"name": "zzznosuchsub918273"}, only_backend="opencli")
+    assert out["error"]["code"] == "NOT_FOUND"
+    assert "r/zzznosuchsub918273 was not found" in out["error"]["message"]
+
+
+def test_empty_subreddit_listing_is_not_found(monkeypatch):
+    from agent_reach.runtime.result import NOT_FOUND, ReachError
+    _page(monkeypatch, {"kind": "ok", "rows": [], "empty": True})
+    with pytest.raises(ReachError) as exc:
+        RedditChannel()._opencli_subreddit(name="python", limit=3, timeout=30, sort="rising")
+    assert exc.value.code == NOT_FOUND
+
+
+def test_blocked_subreddit_page_is_upstream_broken(monkeypatch):
+    from agent_reach.runtime.result import UPSTREAM_BROKEN, ReachError
+    _page(monkeypatch, {"kind": "blocked"})
+    with pytest.raises(ReachError) as exc:
+        RedditChannel()._opencli_subreddit(name="python", limit=3, timeout=30)
+    assert exc.value.code == UPSTREAM_BROKEN
 
 
 @pytest.mark.parametrize("params", [{"sort": "best"}, {"time": "forever"}, {"name": "bad name!"}])

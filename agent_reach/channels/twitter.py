@@ -297,7 +297,7 @@ class TwitterChannel(Channel):
                                         "or an x.com/i/article/<id> link")
         if action == "list" and _list_id(params["target"]) is None:
             raise ReachError(BAD_INPUT, "target must be a list id or an x.com/i/lists/<id> link")
-        if action in ("followers", "following"):
+        if action in ("profile", "tweets", "followers", "following"):
             handle = _handle(params["username"])
             if handle is None:
                 raise ReachError(BAD_INPUT, "username must be an X handle (letters, digits, _; up to 15)")
