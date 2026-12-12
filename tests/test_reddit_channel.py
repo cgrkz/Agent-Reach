@@ -240,12 +240,12 @@ def test_read_comment_budget_sets_api_limit_and_sort(monkeypatch):
     assert "LIMIT = 100" in calls[1]["script"]
 
 
-def test_read_caps_comments_breadth_first_and_says_what_is_missing(monkeypatch):
+def test_read_caps_comments_mixing_threads_and_replies_and_says_what_is_missing(monkeypatch):
     _page(monkeypatch, _thread(n_top=4, replies=3, num_comments=20))
     item, = RedditChannel()._opencli_read(target="1yiq35d", timeout=30, comments=6)
     shown = item["raw"]["comments"]
-    # Every top-level comment first, then replies of the best-ranked threads; parents always kept.
-    assert [c["id"] for c in shown] == ["c0", "c0r0", "c0r1", "c1", "c2", "c3"]
+    # The best threads come with their best replies; parents always kept, thread order kept.
+    assert [c["id"] for c in shown] == ["c0", "c0r0", "c0r1", "c1", "c1r0", "c2"]
     assert item["raw"]["comments_loaded"] == 16
     assert "--- 6 of 20 comments" in item["text"]
     assert item["text"].endswith("[comments not shown: 10 cut by --comments 6 (max 200); "
@@ -536,3 +536,32 @@ def test_page_api_is_unavailable_without_the_page_module(monkeypatch):
 
 def _opencli(installed=True, broken=False, ready=True, hint=""):
     return Mock(installed=installed, broken=broken, ready=ready, hint=hint)
+
+
+def test_pick_comments_gives_big_threads_replies_not_only_top_level():
+    from agent_reach.channels.reddit import pick_comments
+    rows = []
+    for t in range(300):
+        rows.append({"id": f"t{t}", "depth": 0})
+        rows += [{"id": f"t{t}r{r}", "depth": 1} for r in range(3)]
+    shown = pick_comments(rows, 200)
+    assert len(shown) == 200
+    assert sum(1 for c in shown if c["depth"] == 1) > 50
+    kept = {c["id"] for c in shown}
+    assert all(c["id"].split("r")[0] in kept for c in shown if c["depth"] == 1)
+
+
+def test_pick_comments_hangs_an_orphan_reply_on_the_open_comment():
+    from agent_reach.channels.reddit import pick_comments
+    rows = [{"id": "a", "depth": 0}, {"id": "deep", "depth": 3}, {"id": "b", "depth": 0}]
+    assert [c["id"] for c in pick_comments(rows, 2)] == ["a", "b"]
+    assert [c["id"] for c in pick_comments(rows, 3)] == ["a", "deep", "b"]
+
+
+def test_removed_post_is_flagged_from_its_body(monkeypatch):
+    thread = _thread(n_top=1, replies=0, num_comments=1)
+    thread["post"]["selftext"] = "[removed]"
+    thread["post"]["removed"] = ""
+    _page(monkeypatch, thread)
+    item, = RedditChannel()._opencli_read(target="1yiq35d", timeout=30, comments=5)
+    assert item["raw"]["removed"] == "removed"

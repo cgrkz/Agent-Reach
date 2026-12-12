@@ -287,6 +287,26 @@ def _article_target(target: str) -> Optional[str]:
     return f"https://x.com/i/article/{match.group(1)}" if match else None
 
 
+def _article_rows(arg: str, timeout: float) -> list:
+    """OpenCLI's `twitter article` rows; on the warm X tab it skips the adapter's page load and 3 s wait."""
+    if opencli_adapter_available("twitter", "article"):
+        # A post id: the adapter loads x.com/i/status/<id> only for cookies, which the warm
+        # tab has. An /i/article/ link still loads its page, to find the post id there.
+        rows = opencli_items(opencli_warm_adapter("twitter", "article", {"tweet-id": arg}, timeout=timeout,
+                                                  login_hint=_TWITTER_LOGIN_HINT,
+                                                  skip_goto=r"^https://x\.com/i/status/\d+$"))
+        if not rows:
+            raise ReachError(UPSTREAM_BROKEN, "OpenCLI finished but returned no items")
+        return rows
+    return _x(["article", arg], timeout)
+
+
+def _article_item(item: dict) -> dict:
+    """An Article row with its post's publication time, which the article reader does not return."""
+    published = _iso(item.get("published_at")) or _post_time(_status_id(str(item.get("url") or "")))
+    return {**item, "published_at": published}
+
+
 def _list_id(target: str) -> Optional[str]:
     """The numeric id of a list link (x.com/i/lists/<id>) or a bare id."""
     target = str(target).strip()
@@ -327,11 +347,30 @@ def _post_item(item: dict) -> dict:
     if _HANDLE.fullmatch(author) and tweet_id.isdigit():
         url = f"https://x.com/{author}/status/{tweet_id}"  # search rows link to /i/status/<id>
     return {**item, "title": None, "url": url, "author": author or None,
-            "published_at": _iso(item.get("published_at"))}
+            "published_at": _iso(item.get("published_at")) or _post_time(tweet_id)}
 
 
 def _top(args: list, top: int) -> list:
     return args + ["--top-by-engagement", str(top)] if top else args
+
+
+#: X post ids are snowflakes: milliseconds since this epoch in the top 42 bits.
+_X_EPOCH_MS = 1288834974657
+
+
+def _post_time(post_id) -> Optional[str]:
+    """When an X post was published, from its id (posts since late 2010), else None."""
+    try:
+        ms = (int(post_id) >> 22) + _X_EPOCH_MS
+    except (TypeError, ValueError):
+        return None
+    if int(post_id) < 30_000_000_000_000_000:  # a pre-snowflake id carries no time
+        return None
+    return _dt.datetime.fromtimestamp(ms / 1000, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+#: A post whose whole text is t.co links: on X that is how a post carrying an Article reads.
+_LINKS_ONLY = re.compile(r"\s*(?:https://t\.co/\w+\s*)+")
 
 
 def _iso(value) -> Optional[str]:
@@ -357,15 +396,40 @@ def _profile_item(item: dict) -> dict:
     lines = [f"{name} (@{handle})" + (" · verified" if raw.get("verified") else "")]
     if raw.get("bio"):
         lines.append(str(raw["bio"]))
-    for label, key in (("Location", "location"), ("Website", "url"), ("Joined", "created_at")):
-        if raw.get(key):
-            lines.append(f"{label}: {raw[key]}")
+    joined = _iso(raw.get("created_at"))
+    for label, value in (("Location", raw.get("location")), ("Website", raw.get("url")), ("Joined", joined)):
+        if value:
+            lines.append(f"{label}: {value}")
     counts = [f"{label}: {_count(raw[key])}" for label, key in
               (("Followers", "followers"), ("Following", "following"), ("Posts", "tweets"), ("Likes", "likes"))
               if raw.get(key) not in (None, "")]
     if counts:
         lines.append(" · ".join(counts))
-    return {**item, "title": name, "url": f"https://x.com/{handle}", "author": handle, "text": "\n".join(lines)}
+    return {**item, "title": name, "url": f"https://x.com/{handle}", "author": handle, "text": "\n".join(lines),
+            "published_at": joined or None}
+
+
+def _may_carry_article(row: dict) -> bool:
+    """A post that is only t.co links with no media, card or quote: how one carrying an X Article reads."""
+    raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+    text = str(raw.get("text") or row.get("text") or "")
+    no_extras = not raw.get("quoted_tweet") and not raw.get("card") and str(raw.get("has_media")).lower() != "true"
+    return bool(text) and bool(_LINKS_ONLY.fullmatch(text)) and no_extras
+
+
+def _with_article(item: dict, tweet_id: str, timeout: float) -> dict:
+    """The post with its X Article's title and Markdown text, when it carries one."""
+    try:
+        rows = _article_rows(tweet_id, timeout)
+    except ReachError:
+        return item  # a plain link post: the post as it is
+    article = rows[0] if rows else {}
+    content = str((article.get("raw") or {}).get("content") or article.get("text") or "")
+    title = article.get("title")
+    if not content or title == "(Note Tweet)":
+        return item
+    raw = {**(item.get("raw") or {}), "article_title": title, "post_text": item.get("text")}
+    return {**item, "title": title or None, "text": content, "raw": raw}
 
 
 class TwitterChannel(Channel):
@@ -564,7 +628,8 @@ class TwitterChannel(Channel):
             # health, so it is not paused; the checked public page then decides
             # between "not found" and readable.
             raise ContentError(UPSTREAM_BROKEN, f"X returned no post with id {tweet_id}")
-        return [_post_item(post)]
+        item = _post_item(post)
+        return [_with_article(item, tweet_id, timeout) if _may_carry_article(post) else item]
 
     def _opencli_profile(self, *, username: str, timeout: float) -> list:
         return [_profile_item(item) for item in _x(["profile", username.lstrip("@")], timeout)[:1]]
@@ -590,7 +655,7 @@ class TwitterChannel(Channel):
             raise ReachError(BAD_INPUT, "target must be a post link or id carrying an X Article")
         # Rows: title, author, content (Markdown), url. A long post without an
         # Article comes back as title "(Note Tweet)" with its full text.
-        return [{**item, "published_at": _iso(item.get("published_at"))} for item in _x(["article", arg], timeout)[:1]]
+        return [_article_item(item) for item in _article_rows(arg, timeout)[:1]]
 
     def _opencli_trending(self, *, limit: int, timeout: float) -> list:
         if opencli_page_api_available():

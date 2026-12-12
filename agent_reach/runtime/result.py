@@ -131,8 +131,11 @@ def envelope(
     elapsed_ms: int = 0,
     attempts: Optional[list] = None,
     error: Optional[ReachError] = None,
+    waits: Optional[dict] = None,
 ) -> dict:
-    """Build the unified output object."""
+    """Build the unified output object. `waits` (queue_ms, pace_ms) go into meta: time spent before the site was asked."""
+    meta = {"elapsed_ms": elapsed_ms, "attempts": list(attempts or [])}
+    meta.update(waits or {})
     return {
         "schema_version": SCHEMA_VERSION,
         "ok": error is None,
@@ -140,7 +143,7 @@ def envelope(
         "action": action,
         "backend": backend if error is None else None,
         "items": list(items or []) if error is None else [],
-        "meta": {"elapsed_ms": elapsed_ms, "attempts": list(attempts or [])},
+        "meta": meta,
         "error": None
         if error is None
         else {

@@ -423,12 +423,33 @@ def _post_item(row: dict) -> dict:
 
 
 def pick_comments(comments: list, limit: int) -> list:
-    """Up to `limit` comments, shallower ones first, kept in thread order.
+    """Up to `limit` comments in thread order, mixing breadth and depth.
 
-    A reply is only taken once every comment above its depth is in, so each
-    kept reply's parent is kept too and the result spans as many threads as fit.
+    Each comment ranks by its depth plus its place among its siblings (Reddit
+    sends them best first), and always after its parent. So the best top-level
+    comments come with their best replies, a big thread does not fill the budget
+    with top-level comments alone, and every kept reply's parent is kept too.
+    `comments` is in thread order (each reply after its parent), as the page script walks it.
     """
-    chosen = set(sorted(range(len(comments)), key=lambda i: (comments[i].get("depth", 0), i))[:max(0, limit)])
+    rank, depths = [], []
+    open_at = []  # open_at[d] = [index of the latest comment at depth d, replies seen under it]
+    roots = 0
+    for i, c in enumerate(comments):
+        # A reply whose parent is missing hangs on the deepest comment still open.
+        depth = min(max(0, int(c.get("depth") or 0)), len(open_at))
+        del open_at[depth:]
+        if depth == 0:
+            place, above = roots, -1
+            roots += 1
+        else:
+            parent = open_at[depth - 1]
+            place, above = parent[1], rank[parent[0]]
+            parent[1] += 1
+        rank.append(max(depth + place, above + 1))
+        depths.append(depth)
+        open_at.append([i, 0])
+    order = sorted(range(len(comments)), key=lambda i: (rank[i], depths[i], i))
+    chosen = set(order[:max(0, limit)])
     return [c for i, c in enumerate(comments) if i in chosen]
 
 
@@ -444,6 +465,10 @@ def _comment_text(c: dict) -> str:
 def read_item(result: dict, *, comments: int, sort: str) -> dict:
     """The unified read item: post fields plus up to `comments` comments rendered into `text`."""
     post = dict(result.get("post") or {})
+    if not post.get("removed"):
+        # A removed or deleted post keeps its title; Reddit says so only in the body.
+        body = str(post.get("selftext") or "").strip()
+        post["removed"] = {"[removed]": "removed", "[deleted]": "deleted"}.get(body, "")
     every = [c for c in result.get("comments") or [] if isinstance(c, dict)]
     shown = pick_comments(every, comments)
     permalink = str(post.get("permalink") or "")

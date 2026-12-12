@@ -140,7 +140,7 @@ process.stdout.write(JSON.stringify(out));
 # as "no more pages". X's thread adapter, for one, always walks up to 5
 # TweetDetail pages even when one is enough (the requested post is on the first).
 _ADAPTER_RUNNER = """
-const [, pageUrl, registryUrl, adapterUrl, profile, session, site, name, kwargsJson, stopJson] = process.argv;
+const [, pageUrl, registryUrl, adapterUrl, profile, session, site, name, kwargsJson, stopJson, optsJson] = process.argv;
 const { Page } = await import(pageUrl);
 const { getRegistry } = await import(registryUrl);
 let out;
@@ -157,11 +157,23 @@ try {
   try { const h = new URL(here).hostname; onSite = !!domain && (h === domain || h.endsWith('.' + domain)); } catch (e) { onSite = false; }
   if (!onSite) await page.goto(`https://${domain}/`);
   const [marker, limit, enough = null] = JSON.parse(stopJson || '[]');
-  let seen = 0;
+  const opts = JSON.parse(optsJson || '{}');
+  // The tab is on the site already: loads matching skipGoto (and the fixed wait
+  // after them) only re-establish what the warm tab has.
+  const skipGoto = opts.skipGoto ? new RegExp(opts.skipGoto) : null;
+  let seen = 0, skippedLoad = false;
   const proxy = new Proxy(page, { get(target, prop) {
     if (prop === 'evaluate' && marker) return async (code, ...rest) => {
       if (String(code).includes(marker) && ++seen > Number(limit)) return enough;
       return target.evaluate(code, ...rest);
+    };
+    if (prop === 'goto' && skipGoto) return async (url, ...rest) => {
+      skippedLoad = skipGoto.test(String(url));
+      if (!skippedLoad) return target.goto(url, ...rest);
+    };
+    if (prop === 'wait' && skipGoto) return async (...rest) => {
+      if (skippedLoad) { skippedLoad = false; return; }
+      return target.wait(...rest);
     };
     const value = target[prop];
     return typeof value === 'function' ? value.bind(target) : value;
@@ -268,11 +280,13 @@ def opencli_adapter_available(site: str, name: str) -> bool:
 
 
 def opencli_warm_adapter(site: str, name: str, kwargs: dict, *, timeout: float, login_hint: str = "",
-                         stop: Optional[tuple] = None):
+                         stop: Optional[tuple] = None, skip_goto: str = ""):
     """Run OpenCLI's [read] adapter `site/name` on the query slot's warm tab and return its rows.
 
     `stop=(marker, n, answer)` lets only the first n page evaluations whose code
     contains `marker` through; later ones get `answer` (see _ADAPTER_RUNNER).
+    `skip_goto` is a JS regex: the adapter's page loads it matches, and the fixed
+    wait right after one, are skipped, as the warm tab is on the site already.
     The runner refuses non-read commands.
     """
     from agent_reach.runtime.browser_binding import environment
@@ -285,7 +299,8 @@ def opencli_warm_adapter(site: str, name: str, kwargs: dict, *, timeout: float, 
         raise ReachError(NEED_SETUP, f"This OpenCLI version does not expose the {site} {name} adapter")
     node, page, registry, adapter = found
     cmd = [node, "--input-type=module", "-e", _ADAPTER_RUNNER, page.as_uri(), registry.as_uri(), adapter.as_uri(),
-           env["OPENCLI_PROFILE"], _warm_session(site), site, name, json.dumps(kwargs), json.dumps(list(stop or ()))]
+           env["OPENCLI_PROFILE"], _warm_session(site), site, name, json.dumps(kwargs), json.dumps(list(stop or ())),
+           json.dumps({"skipGoto": skip_goto} if skip_goto else {})]
     try:
         out = run_cmd(cmd, timeout=timeout, env=env, label="opencli")
     except CommandFailed as exc:

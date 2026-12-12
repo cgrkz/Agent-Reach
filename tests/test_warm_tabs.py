@@ -101,7 +101,7 @@ def test_warm_adapter_passes_kwargs_stop_and_session(monkeypatch, tmp_path, fake
     assert argv[4:7] == [page.as_uri(), (root / "dist/src/registry.js").as_uri(),
                          (root / "clis/twitter/thread.js").as_uri()]
     assert argv[7:] == ["ctx1", "site:twitter:warm0", "twitter", "thread",
-                        json.dumps({"tweet-id": "1", "limit": 50}), json.dumps(["/TweetDetail", 1, {"data": {}}])]
+                        json.dumps({"tweet-id": "1", "limit": 50}), json.dumps(["/TweetDetail", 1, {"data": {}}]), "{}"]
     assert "cmd.access !== 'read'" in argv[3]  # never runs a write command
     browser.save_session.assert_called_once()
 
@@ -211,3 +211,13 @@ def test_warm_tabs_off_gives_fresh_tabs_and_the_cli(monkeypatch, tmp_path, fake_
     opencli.opencli_page_eval("reddit", "https://www.reddit.com/", "1", timeout=5, mode="reuse")
     assert seen["argv"][-2:] == ["fresh", ""]
     assert not opencli.opencli_adapter_available("twitter", "thread")
+
+
+def test_warm_adapter_skip_goto_is_passed_and_handled(monkeypatch, tmp_path, fake_env):
+    _, page = _opencli_tree(tmp_path, name="article")
+    monkeypatch.setattr(opencli, "_page_module", lambda: ("/usr/bin/node", page))
+    seen = {}
+    monkeypatch.setattr(run, "run_cmd", lambda argv, **kw: seen.update(argv=argv) or json.dumps({"ok": True, "data": []}))
+    opencli.opencli_warm_adapter("twitter", "article", {"tweet-id": "1"}, timeout=5, skip_goto=r"^https://x\.com/i/status/\d+$")
+    assert json.loads(seen["argv"][-1]) == {"skipGoto": r"^https://x\.com/i/status/\d+$"}
+    assert "prop === 'goto' && skipGoto" in seen["argv"][3] and "prop === 'wait' && skipGoto" in seen["argv"][3]

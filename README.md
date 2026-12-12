@@ -28,7 +28,8 @@ A stress test of 1.6.2 on X, Reddit and LinkedIn found:
 
 **X**
 - `twitter read <link>`: the requested post (not the thread root), with author, text and an ISO timestamp. `agent-reach read <x.com link>` uses it. A deleted, protected or never-posted id is `NOT_FOUND`.
-- `twitter profile`: url, handle and a text summary (bio, location, join date, counts) are filled.
+- `twitter profile`: url, handle and a text summary (bio, location, join date, counts) are filled; the join date is ISO 8601.
+- A post that carries an X Article reads as the article: its title and full Markdown text, with the post's date. `twitter article` runs on the kept X tab (0.8 s instead of 5.5 s) and is dated too.
 - `twitter search`: `--sort top|latest`, `--from`, `--has`, `--exclude`, `--top N` (re-rank by engagement). X operators (`since:`, `lang:`, quotes, `OR`) pass through.
 - `twitter thread --limit/--top`, `twitter tweets --top`.
 - New read-only actions: `article` (X Articles as Markdown), `trending`, `list`, `followers`, `following`.
@@ -39,7 +40,9 @@ A stress test of 1.6.2 on X, Reddit and LinkedIn found:
 - `reddit read`:
   - up to 200 comments (`--comments`, `--sort best|top|new|controversial|old|qa`), parents kept;
   - title, url, author, date, score, comment count and upvote ratio filled;
-  - share links (`/r/<sub>/s/<code>`) followed.
+  - share links (`/r/<sub>/s/<code>`) followed;
+  - in big threads, the best top-level comments come with their best replies (before, 200 comments of a 1,000-comment thread were all top-level);
+  - a removed or deleted post is flagged in `raw.removed`.
 - `reddit subreddit` reads the community's listing data, or the community page for sorts Reddit blocks (`/new.json` and `/rising.json` are refused on some networks even when you're signed in). On the page it scrolls until it has `--limit` posts. Options: `--sort hot|new|top|rising|controversial`, `--time`.
 
 **LinkedIn**
@@ -47,7 +50,9 @@ A stress test of 1.6.2 on X, Reddit and LinkedIn found:
   - `/in/` goes to `profile`;
   - `/company/` goes to `company`;
   - `/jobs/view/` goes to the job reader;
-  - posts and articles go to the checked web reader.
+  - posts (`/posts/…`, `/feed/update/urn:li:activity:…`) are read from the post page in the signed-in browser: author, full text and the exact publication time (decoded from the post id). A deleted post is `NOT_FOUND`;
+  - articles (`/pulse/`) go to the checked web reader.
+- `linkedin jobs`: company, location, salary and listing date are in each item's `text`, the company in `author` and the listing date in `published_at`.
 - New read-only actions:
   - `profile` (headline, About, experience, education)
   - `posts` (a person's posts)
@@ -78,6 +83,8 @@ Measured sequentially on warm tabs, signed in, macOS. "First call" is the first 
 | Missing subreddit | 19 s, wrong error | 4.2 s, `NOT_FOUND` |
 | Missing X post | slow `UPSTREAM_BROKEN` | 0.7–2.4 s, `NOT_FOUND` |
 | Two X post reads during a long X search | 30 s timeouts, then X paused for everyone | 3.3–3.7 s |
+| LinkedIn post link | 5–9 s, logged-out page text, no author or date | 1.3–7.8 s, author, text, exact date |
+| X Article | 5.5 s | 0.8 s |
 
 ## Install
 
@@ -107,6 +114,8 @@ Don't run `agent-reach update` on this fork. It installs the official release an
 | `AGENT_REACH_WARM_TABS` | on | `0` gives every call a new tab and a page load (upstream behaviour). |
 | `OPENCLI_SITE_SLOTS` | unset | Your own OpenCLI pool wins over the warm-tab default. |
 
+Each result's `meta` also has `queue_ms` (time waiting for a browser slot) and `pace_ms` (time waiting for search spacing), so slow answers can be told apart from slow sites.
+
 ## Known limits
 
 - Reddit search returns at most about 100 posts per query, as snippets rather than full bodies. Use `reddit read` for the full post.
@@ -114,7 +123,8 @@ Don't run `agent-reach update` on this fork. It installs the official release an
 - Reddit read does not expand "load more comments" links.
 - X followers and following stop when X stops loading more, at around 30 accounts.
 - OpenCLI's LinkedIn job reader fails on some listings. The public job page is used instead.
-- OpenCLI's LinkedIn `posts` and `feed` parsers are rough: post dates can be wrong (taken from the headline), links are often missing, and `feed` can include suggestion widgets.
+- OpenCLI's LinkedIn `posts` and `feed` parsers are rough: post dates can be wrong (taken from the headline), links are often missing, and `feed` can include suggestion widgets. To read one post properly, pass its link to `agent-reach read`.
+- LinkedIn post reads do not include reaction or comment counts, or the comments.
 - Facebook and the other upstream channels are unchanged and untested here.
 - Needs OpenCLI 2.x (tested with 2.1.0) and its Page API.
 
@@ -124,7 +134,7 @@ Don't run `agent-reach update` on this fork. It installs the official release an
 uv run --extra dev pytest -q
 ```
 
-This runs about 890 unit tests, all mocked, so no site is contacted. Live results come from manual stress runs.
+This runs about 930 unit tests, all mocked, so no site is contacted. Live results come from manual stress runs.
 
 ---
 

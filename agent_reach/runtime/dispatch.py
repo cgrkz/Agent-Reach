@@ -254,6 +254,8 @@ def run_action(
                         error=ReachError(BAD_INPUT, f"no backend named '{only_backend}'"))
     clock = Clock(timeout - (time.monotonic() - started))
     attempts: List[dict] = []
+    # Time spent waiting for a browser slot (queue_ms) and for search spacing (pace_ms).
+    waits: Dict[str, int] = {}
     errors: List[ReachError] = []
     cached_errors: List[ReachError] = []
     public_missing: Optional[ReachError] = None
@@ -278,7 +280,10 @@ def run_action(
         # Browser queries wait in line: a few per site and overall share the browser at once.
         browser_action = any(b[0] in {"opencli", "boss-agent-cli"} for b in action.backends)
         lock = query_slot(channel.name, clock) if browser_action else nullcontext()
+        queued_at = time.monotonic()
         with lock:
+            if browser_action:
+                waits["queue_ms"] = int((time.monotonic() - queued_at) * 1000)
             limited = cooldown(channel.name)
             if limited:
                 raise ReachError(RATE_LIMITED, limited["message"])
@@ -296,7 +301,9 @@ def run_action(
                     errors.append(ReachError(TIMEOUT, "no time left for this backend"))
                     break
                 if browser_action and not paced:
+                    pacing_at = time.monotonic()
                     _pace_browser(channel.name, action_name, clock)
+                    waits["pace_ms"] = int((time.monotonic() - pacing_at) * 1000)
                     paced = True
                 try:
                     items = _call_with_deadline(getattr(channel, method_name), clean, clock)
@@ -317,6 +324,7 @@ def run_action(
                     items=items,
                     elapsed_ms=elapsed(),
                     attempts=attempts,
+                    waits=waits,
                 )
         # Last resort for an added channel: every site backend failed (or is
         # paused after failing) with a transient error or a missing login, so
@@ -341,6 +349,7 @@ def run_action(
                     # the public-web rows, so the fallback is auditable.
                     public["meta"]["attempts"] = attempts
                     public["meta"]["elapsed_ms"] = elapsed()
+                    public["meta"].update(waits)
                     return public
                 public_missing = _public_not_found(public)
     except ReachError as exc:
@@ -359,4 +368,5 @@ def run_action(
         elapsed_ms=elapsed(),
         attempts=attempts,
         error=err,
+        waits=waits,
     )
