@@ -85,6 +85,85 @@ def opencli_call(site: str, args, *, timeout: float, login_hint: str = ""):
     return data
 
 
+# Runs in Node next to OpenCLI. The page script arrives on stdin so it never
+# shows up in process listings or hits argv length limits. One ephemeral
+# background tab per call, released afterwards, like an OpenCLI read adapter.
+_PAGE_RUNNER = """
+import { randomUUID } from 'node:crypto';
+const { Page } = await import(process.argv[1]);
+const [, , profile, url, site] = process.argv;
+let code = '';
+for await (const chunk of process.stdin) code += chunk;
+const page = new Page(`site:${site}:${randomUUID()}`, undefined, profile, 'background', 'adapter');
+let out;
+try {
+  await page.goto(url);
+  let data = await page.evaluate(code);
+  if (data && typeof data === 'object' && !Array.isArray(data) && 'session' in data && 'data' in data) data = data.data;
+  out = { ok: true, data };
+} catch (error) {
+  out = { ok: false, error: { code: String(error?.code || ''), message: String(error?.message || error) } };
+} finally {
+  await page.closeWindow?.().catch(() => {});
+}
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def _page_module():
+    """(node, OpenCLI's Page API module), the module None when this OpenCLI lacks it (public export `./browser/page`)."""
+    from pathlib import Path
+
+    from agent_reach.runtime import bridge
+
+    argv, _ = bridge.launch_spec()
+    module = Path(argv[-1]).parent / "browser" / "page.js"
+    return argv[0], (module if module.is_file() else None)
+
+
+def opencli_page_api_available() -> bool:
+    """True when `opencli_page_eval` can run with the installed OpenCLI."""
+    from agent_reach.runtime.result import ReachError
+
+    try:
+        return _page_module()[1] is not None
+    except ReachError:
+        return False
+
+
+def opencli_page_eval(site: str, url: str, script: str, *, timeout: float, login_hint: str = ""):
+    """Open `url` in the Agent Reach browser and return what `script` evaluates to there.
+
+    For when an OpenCLI adapter's own request path is blocked but the page
+    itself still loads for the logged-in browser. Uses OpenCLI's public Page
+    API (the same Browser Bridge an adapter gets); `script` is one JS
+    expression, typically an async IIFE that returns plain JSON data.
+    """
+    from agent_reach.runtime.browser_binding import environment
+    from agent_reach.runtime.result import NEED_SETUP, ReachError
+    from agent_reach.runtime.run import CommandFailed, run_cmd
+
+    env = environment(site)
+    node, module = _page_module()
+    if module is None:
+        raise ReachError(NEED_SETUP, "This OpenCLI version does not expose its Page API")
+    cmd = [node, "--input-type=module", "-e", _PAGE_RUNNER, module.as_uri(), env["OPENCLI_PROFILE"], url, site]
+    try:
+        out = run_cmd(cmd, timeout=timeout, env=env, label="opencli", input_data=script)
+    except CommandFailed as exc:
+        raise _opencli_error(exc.stdout or exc.stderr, login_hint) from None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        raise _opencli_error(out, login_hint) from None
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        # JSON is YAML, so the runner's error object goes through the same mapping as adapters'.
+        raise _opencli_error(json.dumps(data if isinstance(data, dict) else {"ok": False}), login_hint)
+    from agent_reach.runtime import browser
+    browser.save_session()
+    return data.get("data")
+
+
 def opencli_items(rows) -> list:
     """Map OpenCLI result rows to unified items, keeping each row in `raw`."""
     from agent_reach.runtime.result import make_item, unix_to_iso
