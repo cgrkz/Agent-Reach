@@ -44,6 +44,10 @@ A stress test of 1.6.2 on X, Reddit and LinkedIn found:
   - in big threads, the best top-level comments come with their best replies (before, 200 comments of a 1,000-comment thread were all top-level);
   - a removed or deleted post is flagged in `raw.removed`.
 - `reddit subreddit` reads the community's listing data, or the community page for sorts Reddit blocks (`/new.json` and `/rising.json` are refused on some networks even when you're signed in). On the page it scrolls until it has `--limit` posts. Options: `--sort hot|new|top|rising|controversial`, `--time`.
+- `reddit communities <topic>` (new) finds communities the way Reddit's Communities search tab does:
+  - name, description, weekly visitors and weekly contributions from the search page, plus member count and start date from each community's about data;
+  - up to 50 per call (`--limit`, default 10);
+  - Reddit's community search is fuzzy and returns something even for nonsense, so judge results by name and description.
 
 **LinkedIn**
 - `agent-reach read <url>` routing:
@@ -81,6 +85,7 @@ Measured sequentially on warm tabs, signed in, macOS. "First call" is the first 
 | Subreddit, hot or top | 8.9 s | 1.1–1.8 s |
 | Subreddit, newest 25 posts | – | 3.6–5.2 s |
 | Missing subreddit | 19 s, wrong error | 4.2 s, `NOT_FOUND` |
+| Reddit community search (3 / 12 / 50 communities) | not available | 1.7 s / 5.2 s / 9.5 s |
 | Missing X post | slow `UPSTREAM_BROKEN` | 0.7–2.4 s, `NOT_FOUND` |
 | Two X post reads during a long X search | 30 s timeouts, then X paused for everyone | 3.3–3.7 s |
 | LinkedIn post link | 5–9 s, logged-out page text, no author or date | 1.3–7.8 s, author, text, exact date |
@@ -134,7 +139,7 @@ Each result's `meta` also has `queue_ms` (time waiting for a browser slot) and `
 uv run --extra dev pytest -q
 ```
 
-This runs about 930 unit tests, all mocked, so no site is contacted. Live results come from manual stress runs.
+This runs about 945 unit tests, all mocked, so no site is contacted. Live results come from manual stress runs.
 
 ---
 
@@ -245,7 +250,7 @@ agent-reach read https://www.v2ex.com/t/123   # 按链接自动选渠道
 | boss | 可选 | 搜职位和 JD | 登录 |
 | xiaoyuzhou | 可选 | 播客转文字 | Groq Key |
 | linkedin | 可选 | 搜职位、读职位详情、个人主页、个人帖子、公司页、搜人、首页动态 | 公开职位不用登录；其余要登录 |
-| reddit | 可选 | 搜帖子、读正文、看评论、看版块 | 登录 |
+| reddit | 可选 | 搜帖子、搜社区、读正文、看评论、看版块 | 登录 |
 | twitter | 实验 | 搜推文（可按最新/作者/类型筛选）、用户资料、用户推文、读推文串、长文 Article、趋势、列表、关注关系 | 登录 |
 | facebook | 实验 | 搜索、主页资料 | 登录 |
 | instagram | 实验 | 搜用户、主页资料、用户帖子 | 登录 |

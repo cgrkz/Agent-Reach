@@ -68,6 +68,7 @@ agent-reach read <链接>                   # 按链接自动选渠道
   - `linkedin people <关键词>` 搜人：每次调用都计入 LinkedIn 每月的人脉搜索商业额度，默认 3 条、最多 10 条。已知主页链接就直接用 profile；不要为了确认身份反复搜，也不要批量搜。
   - X：`search` 可加 `--sort latest`（默认 top）、`--from <handle>`、`--has media|images|videos|links|replies`、`--exclude replies|retweets|media|links`、`--top N`（按互动量挑前 N 条）；查询里的 X 运算符（`"短语"`、`OR`、`lang:en`、`since:2026-01-01`）原样生效；这些筛选只在站内生效，`backend: public-web` 的结果不受筛选。`tweets` 和 `thread` 也支持 `--top N`，`thread` 支持 `--limit`（默认 50）。每次上限：`search`、`tweets` 最多 100 条，`thread` 最多 200 条。点赞、转发、回复、浏览数在 `raw` 里。
   - X：`article <帖子链接/ID 或 x.com/i/article/<id>>` 读长文 Article 全文（Markdown）；对带 Article 的帖子用 `read` 会直接返回 Article；`trending` 看当前账号所在地区的趋势话题；`list <列表 ID 或 x.com/i/lists/<id>>` 读列表时间线；`followers` / `following <handle>` 看关注关系（默认 5 条、最多 100 条，按需少量取）。
+  - Reddit：`communities <主题>` 像 Reddit 的社区搜索页一样按关键词找社区（subreddit），带成员数、每周访客和每周贡献（发帖和评论）；`subreddit <名字> --sort top --time week|month|year|all`（也可 hot、new、rising、controversial）看某个社区的帖子，`search <关键词> --subreddit <名字>` 在一个社区里搜。社区搜索是模糊匹配，按名字和简介判断是否相关。
 - 各平台公开能做什么、Reach 补什么，见 [能力边界](references/capabilities.md)：用户问"能查什么/查得全吗"或要判断结果完整度时读它。
 
 ## 渠道

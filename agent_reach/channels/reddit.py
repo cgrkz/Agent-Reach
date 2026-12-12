@@ -61,6 +61,12 @@ _COMMENT_CHARS = 2000
 _SELFTEXT_CHARS = 20000
 #: Body text kept per post in a subreddit listing; `read` returns the full post.
 _LISTING_TEXT_CHARS = 2000
+#: Communities one search may return; Reddit sends 10 per page.
+COMMUNITY_LIMIT = 50
+_COMMUNITY_EXTRA_PAGES = 5
+_COMMUNITY_TEXT_CHARS = 1000
+#: About requests (member counts, creation dates) a community search runs at once.
+_ABOUT_CONCURRENCY = 5
 
 
 def _reddit(args, timeout: float) -> list:
@@ -356,6 +362,128 @@ _SUBREDDIT_JS = r"""
 """
 
 
+# Reads the community cards Reddit server-renders on /search/?type=communities (the
+# Communities tab) and follows its "load more" partials, like _SEARCH_JS. Reddit's
+# /subreddits/search.json is refused on some networks, while each community's
+# /r/<name>/about.json answers from the page; ABOUT of those run at a time to add
+# member counts and creation dates. A failed about request leaves those fields empty.
+_COMMUNITIES_JS = r"""
+(async () => {
+  const LIMIT = __LIMIT__, QUERY = __QUERY__, EXTRA_PAGES = __PAGES__, PAGE = __PAGE__;
+  const ABOUT = __ABOUT__, CHARS = __CHARS__;
+  const origin = location.origin;
+  const rows = [], seen = new Set(), followed = new Set();
+  const int = (v) => { const n = Number(v); return v !== null && v !== '' && Number.isFinite(n) ? Math.trunc(n) : null; };
+  function collect(root) {
+    let cards = 0;
+    for (const card of root.querySelectorAll('[data-testid="search-community"]')) {
+      cards++;
+      if (rows.length >= LIMIT) break;
+      let sub = {};
+      for (const el of card.querySelectorAll('[data-faceplate-tracking-context]')) {
+        try {
+          const c = JSON.parse(el.getAttribute('data-faceplate-tracking-context'));
+          if (c && c.subreddit && c.subreddit.name) { sub = c.subreddit; break; }
+        } catch (e) { /* not community telemetry */ }
+      }
+      const link = card.querySelector('a[href^="/r/"]');
+      const m = ((link && link.getAttribute('href')) || '').match(/^\/r\/([A-Za-z0-9_]+)/);
+      const name = String(sub.name || (m ? m[1] : ''));
+      if (!name || seen.has(name.toLowerCase())) continue;
+      seen.add(name.toLowerCase());
+      let visitors = null, contributions = null;
+      for (const n of card.querySelectorAll('faceplate-number[number]')) {
+        const label = (n.parentElement && n.parentElement.textContent) || '';
+        if (/visitor/i.test(label)) visitors = int(n.getAttribute('number'));
+        else if (/contribution/i.test(label)) contributions = int(n.getAttribute('number'));
+      }
+      const desc = card.querySelector('[data-testid="search-subreddit-desc-text"]');
+      rows.push({
+        name, id: String(sub.id || ''), description: desc ? desc.textContent.trim().slice(0, CHARS) : '',
+        weekly_visitors: visitors, weekly_contributions: contributions,
+        nsfw: Boolean(sub.nsfw), quarantined: Boolean(sub.quarantined),
+      });
+    }
+    return cards;
+  }
+  function nextPage(root) {
+    for (const partial of root.querySelectorAll('faceplate-partial[src]')) {
+      let url;
+      try { url = new URL(partial.getAttribute('src'), origin); } catch (e) { continue; }
+      if (url.origin !== origin || !/^\/svc\/shreddit\/search(?:\/|$)/.test(url.pathname)) continue;
+      if (!url.searchParams.get('cursor') || url.searchParams.get('type') !== 'communities') continue;
+      if (url.searchParams.has('q') && url.searchParams.get('q') !== QUERY) continue;
+      const next = url.pathname + url.search;
+      if (!followed.has(next)) return next;
+    }
+    return '';
+  }
+  // A warm tab already on Reddit fetches the search page instead of loading it.
+  let root = document, path = location.pathname;
+  if (!__NAVIGATED__) {
+    let response, html;
+    try {
+      response = await fetch(PAGE, { credentials: 'include' });
+      html = await response.text();
+    } catch (e) { return { kind: 'need-page', detail: 'network error' }; }
+    if (response.status === 429) return { kind: 'rate-limited' };
+    if (!response.ok || /blocked by network security/i.test(html)) return { kind: 'need-page', detail: 'HTTP ' + response.status };
+    root = new DOMParser().parseFromString(html, 'text/html');
+    path = new URL(response.url, origin).pathname;
+  }
+  const cards = collect(root);
+  if (!cards) {
+    const text = (root.body && (root.body.innerText || root.body.textContent)) || '';
+    if (/blocked by network security/i.test(text)) return { kind: 'blocked' };
+    if (/too many requests|whoa there, pardner/i.test(text)) return { kind: 'rate-limited' };
+    if (/\/login\/?$|\/account\/login/.test(path)) return { kind: 'login' };
+    if (root.querySelector('#challenge-form')
+        || /just a moment|security verification|prove your humanity/i.test(root.title)) return { kind: 'challenge' };
+    if (/no (?:results|communities) found|couldn.t find any results/i.test(text)) return { kind: 'ok', rows: [], empty: true };
+    return { kind: 'malformed', detail: 'the search page showed no community cards', title: root.title };
+  }
+  let partial = '';
+  for (let page = 0; rows.length < LIMIT && page < EXTRA_PAGES; page++) {
+    const next = nextPage(root);
+    if (!next) break;
+    followed.add(next);
+    let response, text;
+    try {
+      response = await fetch(next, { credentials: 'include' });
+      text = await response.text();
+    } catch (e) { partial = 'network error'; break; }
+    if (response.status === 429) { partial = 'rate-limited'; break; }
+    if (!response.ok || /blocked by network security/i.test(text)) { partial = 'HTTP ' + response.status; break; }
+    root = new DOMParser().parseFromString(text, 'text/html');
+    if (!collect(root)) break;
+  }
+  // Member counts and creation dates: one small request per community, ABOUT at a time.
+  let about = 'ok', cursor = 0;
+  async function worker() {
+    while (cursor < rows.length && about === 'ok') {
+      const row = rows[cursor++];
+      let response;
+      try {
+        response = await fetch('/r/' + encodeURIComponent(row.name) + '/about.json?raw_json=1',
+          { credentials: 'include', headers: { accept: 'application/json' } });
+      } catch (e) { continue; }
+      if (response.status === 429) { about = 'rate-limited'; return; }
+      if (!response.ok) continue;  // private or banned communities answer 403/404
+      let data;
+      try { data = (await response.json()).data || {}; } catch (e) { continue; }
+      row.members = int(data.subscribers);
+      row.title = String(data.title || '');
+      row.created_utc = Number(data.created_utc) || 0;
+      row.type = String(data.subreddit_type || '');
+      if (!row.description) row.description = String(data.public_description || '').trim().slice(0, CHARS);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(ABOUT, rows.length) }, worker));
+  return { kind: 'ok', rows, partial, about };
+})()
+"""
+
+
 def _fill(template: str, **values) -> str:
     for key, value in values.items():
         template = template.replace(f"__{key.upper()}__", json.dumps(value))
@@ -529,6 +657,35 @@ def read_target(target: str) -> tuple:
     raise ReachError(BAD_INPUT, "target must be a reddit.com post link, a redd.it link or a post id")
 
 
+def _community_item(row: dict) -> dict:
+    """One community card from the Communities search tab, plus its about data when it answered."""
+    name = str(row.get("name") or "").strip()
+    members = _count(row.get("members"))
+    visitors = _count(row.get("weekly_visitors"))
+    contributions = _count(row.get("weekly_contributions"))
+    created = _iso(row.get("created_utc")) if row.get("created_utc") else None
+    kind = str(row.get("type") or "").strip()
+    facts = [f"r/{name}"]
+    facts += [f"{n:,} {label}" for n, label in ((members, "members"), (visitors, "weekly visitors"),
+                                                 (contributions, "weekly contributions")) if n is not None]
+    if created:
+        facts.append(f"since {created[:10]}")
+    facts += [flag for flag, on in (("NSFW", row.get("nsfw")), ("quarantined", row.get("quarantined")),
+                                    (kind, kind and kind != "public")) if on]
+    title = str(row.get("title") or "").strip()
+    description = str(row.get("description") or "").strip()
+    raw = {"name": name, "id": row.get("id") or None, "title": title or None, "description": description or None,
+           "members": members, "weekly_visitors": visitors, "weekly_contributions": contributions,
+           "created_at": created, "type": kind or None, "nsfw": bool(row.get("nsfw")),
+           "quarantined": bool(row.get("quarantined"))}
+    return make_item(
+        title=f"r/{name}" + (f": {title}" if title and title.lower() != name.lower() else ""),
+        url=f"https://www.reddit.com/r/{name}/",
+        text="\n\n".join(p for p in (" · ".join(facts), description) if p),
+        raw=raw,
+    )
+
+
 def _page_error(result, what: str) -> ReachError:
     kind = result.get("kind") if isinstance(result, dict) else None
     if kind == "blocked":
@@ -577,6 +734,10 @@ def _search_url(query: str, sort: str, time: str, subreddit: str) -> str:
         base += "/r/" + quote(subreddit, safe="")
         params["restrict_sr"] = "1"
     return f"{base}/search/?{urlencode(params)}"
+
+
+def _communities_url(query: str) -> str:
+    return "https://www.reddit.com/search/?" + urlencode({"q": query, "type": "communities"})
 
 
 def _subreddit_url(name: str, sort: str, time: str) -> str:
@@ -652,6 +813,17 @@ class RedditChannel(Channel):
             (("opencli", "_opencli_subreddit"),),
             live_test={"name": "python", "limit": 2},
         ),
+        Action(
+            "communities",
+            "Find communities (subreddits) by keyword, like Reddit's Communities search tab: name, description, "
+            "members, weekly visitors and weekly contributions",
+            (
+                Param("query", "topic or community name to look for"),
+                Param("limit", f"max communities, 1-{COMMUNITY_LIMIT}", required=False, type=int, default=10),
+            ),
+            (("opencli", "_opencli_communities"),),
+            live_test={"query": "python", "limit": 2},
+        ),
     )
 
     def can_handle(self, url: str) -> bool:
@@ -673,6 +845,11 @@ class RedditChannel(Channel):
             _choice(params, "time", TIMES)
             if not _subreddit_name(params["name"]):
                 raise ReachError(BAD_INPUT, "missing subreddit name")
+        elif action == "communities":
+            if not str(params.get("query") or "").strip():
+                raise ReachError(BAD_INPUT, "missing query")
+            if not 1 <= params["limit"] <= COMMUNITY_LIMIT:
+                raise ReachError(BAD_INPUT, f"limit must be from 1 to {COMMUNITY_LIMIT}")
 
     # ── unified entry backends ──
 
@@ -745,3 +922,20 @@ class RedditChannel(Channel):
         if not rows:
             raise ReachError(NOT_FOUND, f"r/{sub} has no posts in its {sort} listing")
         return [_post_item(r) for r in rows[:limit]]
+
+    def _opencli_communities(self, *, query: str, limit: int, timeout: float) -> list:
+        if not opencli_page_api_available():
+            raise ReachError(UPSTREAM_BROKEN, "This OpenCLI version cannot run Reddit's community search; "
+                             "it needs OpenCLI's Page API (2.1 or later)")
+        url = _communities_url(query)
+        script = _fill(_COMMUNITIES_JS, limit=limit, query=query, pages=_COMMUNITY_EXTRA_PAGES, page=url,
+                       about=_ABOUT_CONCURRENCY, chars=_COMMUNITY_TEXT_CHARS)
+        result = _page_eval(url, script, timeout=timeout, mode="reuse")
+        if not isinstance(result, dict) or result.get("kind") != "ok":
+            raise _page_error(result, "community search page")
+        rows = [r for r in result.get("rows") or [] if isinstance(r, dict) and r.get("name")]
+        if not rows:
+            if result.get("empty"):
+                raise ReachError(NOT_FOUND, "Reddit found no communities for this query")
+            raise ReachError(UPSTREAM_BROKEN, "Reddit's community search page returned no readable results")
+        return [_community_item(r) for r in rows[:limit]]

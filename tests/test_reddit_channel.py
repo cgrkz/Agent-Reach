@@ -565,3 +565,109 @@ def test_removed_post_is_flagged_from_its_body(monkeypatch):
     _page(monkeypatch, thread)
     item, = RedditChannel()._opencli_read(target="1yiq35d", timeout=30, comments=5)
     assert item["raw"]["removed"] == "removed"
+
+
+# ── communities (Reddit's Communities search tab) ──
+
+
+def _community(name, **extra):
+    row = {"name": name, "id": f"t5_{name.lower()}", "description": f"About {name}.",
+           "weekly_visitors": 291757, "weekly_contributions": 12444, "nsfw": False, "quarantined": False}
+    row.update(extra)
+    return row
+
+
+def test_communities_read_the_communities_tab_and_add_member_counts(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    calls = _page(monkeypatch, {"kind": "ok", "about": "ok", "rows": [
+        _community("AI_Agents", members=502405, title="AI Agents", created_utc=1682702243.0, type="public"),
+        _community("agentsofai", members=137787, title="AgentsOfAI", created_utc=1740009600, type="public"),
+        _community("Agent_AI", weekly_visitors=999, weekly_contributions=38),  # its about request failed
+        _community("extra"),
+    ]})
+    first, second, third = RedditChannel()._opencli_communities(query="AI agents", limit=3, timeout=30)
+    assert len(calls) == 1 and calls[0]["site"] == "reddit" and calls[0]["mode"] == "reuse"
+    url = urlsplit(calls[0]["url"])
+    assert (url.scheme, url.netloc, url.path) == ("https", "www.reddit.com", "/search/")
+    assert parse_qs(url.query) == {"q": ["AI agents"], "type": ["communities"]}
+    # The JSON community search is refused on some networks; the page and per-community about data are not.
+    assert "/subreddits/search.json" not in calls[0]["script"] and "about.json" in calls[0]["script"]
+    assert first["title"] == "r/AI_Agents: AI Agents" and first["url"] == "https://www.reddit.com/r/AI_Agents/"
+    assert first["author"] is None and first["published_at"] is None
+    assert first["text"] == ("r/AI_Agents · 502,405 members · 291,757 weekly visitors · 12,444 weekly contributions"
+                             " · since 2023-04-28\n\nAbout AI_Agents.")
+    assert first["raw"] == {"name": "AI_Agents", "id": "t5_ai_agents", "title": "AI Agents",
+                            "description": "About AI_Agents.", "members": 502405, "weekly_visitors": 291757,
+                            "weekly_contributions": 12444, "created_at": "2023-04-28T17:17:23Z", "type": "public",
+                            "nsfw": False, "quarantined": False}
+    assert second["title"] == "r/agentsofai"  # a title that only repeats the name is left out
+    assert third["text"] == "r/Agent_AI · 999 weekly visitors · 38 weekly contributions\n\nAbout Agent_AI."
+    assert third["raw"]["members"] is None and third["raw"]["created_at"] is None
+
+
+def test_communities_flag_nsfw_quarantined_and_non_public(monkeypatch):
+    _page(monkeypatch, {"kind": "ok", "rows": [
+        _community("spicy", nsfw=True, quarantined=True, type="restricted", weekly_visitors=None,
+                   weekly_contributions=None, description=""),
+    ]})
+    (item,) = RedditChannel()._opencli_communities(query="x", limit=5, timeout=30)
+    assert item["text"] == "r/spicy · NSFW · quarantined · restricted"
+    assert item["raw"]["description"] is None and item["raw"]["nsfw"] is True
+
+
+@pytest.mark.parametrize("result,code", [
+    ({"kind": "ok", "rows": [], "empty": True}, "NOT_FOUND"),
+    ({"kind": "ok", "rows": []}, "UPSTREAM_BROKEN"),
+    ({"kind": "ok", "rows": [{"name": ""}]}, "UPSTREAM_BROKEN"),
+    ({"kind": "malformed", "detail": "the search page showed no community cards"}, "UPSTREAM_BROKEN"),
+    ({"kind": "blocked"}, "UPSTREAM_BROKEN"),
+    ({"kind": "rate-limited"}, "RATE_LIMITED"),
+    ({"kind": "login"}, "NEED_LOGIN"),
+    ({"kind": "challenge"}, "PLATFORM_BLOCKED"),
+    (None, "UPSTREAM_BROKEN"),
+])
+def test_community_search_failures_map_to_reach_codes(monkeypatch, result, code):
+    from agent_reach.runtime.result import ReachError
+    _page(monkeypatch, result)
+    with pytest.raises(ReachError) as err:
+        RedditChannel()._opencli_communities(query="x", limit=5, timeout=30)
+    assert err.value.code == code
+
+
+def test_blocked_warm_tab_community_search_gets_one_real_page_load(monkeypatch):
+    calls = _page(monkeypatch, lambda url: {"kind": "need-page"} if len(calls) == 1 else
+                  {"kind": "ok", "rows": [_community("python")]})
+    items = RedditChannel()._opencli_communities(query="python", limit=5, timeout=30)
+    assert [c["mode"] for c in calls] == ["reuse", "load"] and items[0]["raw"]["name"] == "python"
+
+
+@pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 51}, {"query": "  "}])
+def test_communities_reject_bad_input_before_any_request(monkeypatch, params):
+    from agent_reach.runtime.dispatch import run_action
+    calls = _page(monkeypatch, {"kind": "ok", "rows": [_community("python")]})
+    out = run_action(RedditChannel(), "communities", {"query": "python", **params}, only_backend="opencli")
+    assert out["error"]["code"] == "BAD_INPUT" and calls == []
+
+
+def test_communities_need_the_page_api(monkeypatch):
+    from agent_reach.channels import reddit
+    from agent_reach.runtime.result import UPSTREAM_BROKEN, ReachError
+    monkeypatch.setattr(reddit, "opencli_page_api_available", lambda: False)
+    monkeypatch.setattr(reddit, "opencli_call", Mock(side_effect=AssertionError("no adapter exists for this")))
+    with pytest.raises(ReachError) as err:
+        RedditChannel()._opencli_communities(query="python", limit=5, timeout=30)
+    assert err.value.code == UPSTREAM_BROKEN and "Page API" in err.value.message
+
+
+def test_community_search_is_paced_like_post_search():
+    from agent_reach.runtime import dispatch, state
+    from agent_reach.runtime.clock import Clock
+    dispatch._pace_browser("reddit", "read", Clock(10.0))
+    assert "reddit" not in state.load().get("request_starts", {})
+    dispatch._pace_browser("reddit", "communities", Clock(10.0))
+    assert "reddit" in state.load()["request_starts"]
+
+
+def test_skill_channel_table_lists_communities():
+    from agent_reach.runtime.manage import render_skill
+    assert "| reddit | optional | search, read, subreddit, communities |" in render_skill("en")

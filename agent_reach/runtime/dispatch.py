@@ -152,7 +152,7 @@ def _search_interval() -> float:
 
 
 def _pace_browser(channel: str, action: str, clock: Clock) -> None:
-    if action not in {"search", "jobs"}:
+    if action not in {"search", "jobs", "communities"}:
         return
     # Same-site queries may now run side by side; read, wait and record the start
     # under one lock so two of them cannot both skip the interval.

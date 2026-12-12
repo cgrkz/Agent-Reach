@@ -103,7 +103,7 @@ This table reflects the current release.
 | web | default | web search, page reading (fallback) | nothing |
 | v2ex | default | hot topics, nodes, topics with replies, users | nothing |
 | bilibili | default | search, video info, trending, subtitles | nothing; subtitles need a login (QR scan) |
-| reddit | optional | search posts, read text/comments, browse a subreddit | login |
+| reddit | optional | search posts, find communities, read text/comments, browse a subreddit | login |
 | linkedin | optional | search jobs, read job details, profiles, a person's posts, company pages, people search, home feed | public jobs need nothing; the rest needs a login |
 | xiaohongshu | optional | search notes, read text, view comments | login |
 | xueqiu | optional | real-time quotes, stock search, hot posts, hot stocks | quotes need nothing; hot posts and stocks need a login |
