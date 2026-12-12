@@ -180,8 +180,11 @@ def _cmd_read(args: Sequence[str]) -> int:
         return _bad_input(None, "read", f"{exc}; usage: agent-reach read <url>")
     readers = [ch for ch in unified_channels() if find_action(ch, "read")]
     specific = [ch for ch in readers if ch.name != "web"]
-    target = next((ch for ch in specific if ch.can_handle(ns.url)), None)
-    if target is not None and target.name == "reddit" and ns.backend in ("jina", "exa"):
+    target = next((ch for ch in specific if ch.can_handle(ns.url) and ch.reads(ns.url)), None)
+    site_read = find_action(target, "read") if target is not None else None
+    if (site_read is not None and ns.backend in ("jina", "exa")
+            and ns.backend not in {label for label, _ in site_read.backends}):
+        # `--backend jina|exa` names a Web reader, not a site tool.
         target = next((ch for ch in readers if ch.name == "web"), None) or target
     target = target or next((ch for ch in readers if ch.name == "web"), None)
     if target is None:

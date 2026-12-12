@@ -33,6 +33,15 @@ class LinkedInChannel(OpenCLISiteChannel):
             args += ["--location", location]
         return self._opencli(args, timeout)[:limit]
 
+    def reads(self, url):
+        # `read` covers job pages only; posts, articles, profiles and company
+        # pages go to the Web reader, whose content checks reject 404 and sign-up pages.
+        try:
+            self._job_url(str(url))
+        except (ReachError, ValueError):
+            return False
+        return True
+
     def _read(self, *, target, timeout):
         if not host_matches(str(target), "linkedin.com"):
             raise ReachError(BAD_INPUT, "Expected a linkedin.com job URL")

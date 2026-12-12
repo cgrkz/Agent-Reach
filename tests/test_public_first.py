@@ -182,3 +182,38 @@ def test_invalid_job_links_fail_before_public_or_browser_access(target, monkeypa
     out = run_action(LinkedInChannel(), "read", {"target": target})
     assert out["error"]["code"] == "BAD_INPUT"
     request.assert_not_called()
+
+
+def test_added_linkedin_job_read_without_login_falls_back_to_public_page(monkeypatch, capsys):
+    data = state.load()
+    data["channels"]["linkedin"] = {"added_at": state.now()}
+    state.save(data)
+    monkeypatch.setattr(LinkedInChannel, "_opencli", Mock(side_effect=ReachError(
+        "NEED_LOGIN", "LinkedIn job-detail requires an active signed-in LinkedIn browser session.")))
+    jina = Mock(return_value=[make_item(title="Senior AI Agent Engineer | LinkedIn Jobs",
+                                        url="https://www.linkedin.com/jobs/view/4500511181", text=TEXT)])
+    monkeypatch.setattr(WebChannel, "_jina_read", lambda self, **k: jina(**k))
+    assert cli.main(["read", "https://www.linkedin.com/jobs/view/senior-ai-agent-engineer-12%2B-years-at-yochana-4500511181"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] and out["channel"] == "linkedin" and out["backend"] == "public-web"
+    assert jina.call_args.kwargs["target"] == "https://www.linkedin.com/jobs/view/4500511181"
+    assert [a["result"] for a in out["meta"]["attempts"]][0] == "NEED_LOGIN"
+
+
+def test_non_job_linkedin_links_read_through_the_checked_web_route(monkeypatch, capsys):
+    monkeypatch.setattr(LinkedInChannel, "_opencli", Mock(side_effect=AssertionError("jobs-only tool used")))
+    monkeypatch.setattr(WebChannel, "_jina_read", lambda self, **k: [make_item(
+        title="Anthropic | LinkedIn", url=k["target"], text=TEXT)])
+    assert cli.main(["read", "https://www.linkedin.com/company/anthropicresearch/"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] and out["channel"] == "web"
+
+
+def test_public_not_found_page_answers_without_starting_site_tools(monkeypatch):
+    from agent_reach.runtime import browser
+    monkeypatch.setattr(browser, "ensure_running", Mock(side_effect=AssertionError("started the browser")))
+    monkeypatch.setattr(LinkedInChannel, "_opencli", Mock(side_effect=AssertionError("used site tool")))
+    monkeypatch.setattr(WebChannel, "_jina_read", lambda self, **k: [make_item(
+        title="Page Not Found | LinkedIn", url=URL, text="Uh oh, we can’t seem to find the page you’re looking for.")])
+    out = run_action(LinkedInChannel(), "read", {"target": URL})
+    assert not out["ok"] and out["error"]["code"] == "NOT_FOUND"
