@@ -195,6 +195,15 @@ class LinkedInChannel(OpenCLISiteChannel):
             args += ["--location", location]
         return self._run("search", args, timeout)[:limit]
 
+    def health_key(self, action, params):
+        # `read` runs a different OpenCLI command per page kind: a broken job
+        # reader must not pause profile and company reads.
+        if action == "read":
+            kind = _read_kind(str(params.get("target", "")))
+            if kind:
+                return f"read:{kind}"
+        return action
+
     def reads(self, url):
         # `read` covers job, profile and company pages; posts, articles and
         # everything else go to the Web reader, whose content checks reject 404 and sign-up pages.

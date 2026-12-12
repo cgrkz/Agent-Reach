@@ -334,7 +334,7 @@ def test_twitter_search_items_are_shaped_like_read(x):
 
 @pytest.mark.parametrize("params,args", [
     ({}, ["tweets", "karpathy", "--limit", "5", "--page-delay", "1"]),
-    ({"limit": 200, "top": 10}, ["tweets", "karpathy", "--limit", "200", "--page-delay", "1",
+    ({"limit": 100, "top": 10}, ["tweets", "karpathy", "--limit", "100", "--page-delay", "1",
                                  "--top-by-engagement", "10"]),
 ])
 def test_twitter_tweets_options(x, params, args):

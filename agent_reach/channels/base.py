@@ -92,6 +92,15 @@ class Channel(ABC):
     def validate_params(self, action: str, params: dict) -> None:
         """Reject site-specific invalid input before installation or session setup."""
 
+    def health_key(self, action: str, params: dict) -> str:
+        """Which pause a backend failure of this call sets and obeys; the action by default.
+
+        A channel whose action serves different upstream commands (LinkedIn `read`:
+        jobs, profiles, companies) returns one key per command, so one broken
+        command does not pause the others.
+        """
+        return action
+
     def reads(self, url: str) -> bool:
         """Whether `agent-reach read <url>` should use this channel's `read` action.
 

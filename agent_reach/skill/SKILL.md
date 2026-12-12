@@ -55,7 +55,7 @@ agent-reach read <链接>                   # 按链接自动选渠道
 
 ## 登录与专用浏览器
 
-所有浏览器渠道共用一个专用浏览器（优先 CloakBrowser，装不上时用本机 Chrome），默认无头不弹窗，闲置 10 分钟自动关闭，下次调用自动重开。可以并行调用（包括子代理同时查）：同一平台最多同时 2 条，所有平台合计 4 条，多出来的自动排队；同一平台的两次搜索之间至少隔 5 秒（可用 `AGENT_REACH_SEARCH_INTERVAL` 调整）。X、Reddit、LinkedIn 各保留一个常驻标签页，重复调用不用重新加载页面。
+所有浏览器渠道共用一个专用浏览器（优先 CloakBrowser，装不上时用本机 Chrome），默认无头不弹窗，闲置 10 分钟自动关闭，下次调用自动重开。可以并行调用（包括子代理同时查）：同一平台最多同时 2 条，所有平台合计 4 条，多出来的自动排队；同一平台的两次搜索之间至少隔 5 秒（可用 `AGENT_REACH_SEARCH_INTERVAL` 调整）。X、Reddit、LinkedIn 保留常驻标签页（每条并行调用一个），重复调用不用重新加载页面。
 
 第一次用某个网站时，如果用户的 Chrome 已连接 OpenCLI 扩展，程序会把该站登录自动复制一次到专用浏览器，之后一直复用；只复制该站，不动原浏览器。登录失效或没有可复制的来源时，才请用户本人 `agent-reach login <渠道>`。刷新、选来源、退出等细节见 [会话与专用浏览器](references/sessions.md)：用户要登录、退出、换账号，或遇到 `NEED_LOGIN` 时读它。
 
@@ -66,7 +66,7 @@ agent-reach read <链接>                   # 按链接自动选渠道
 - 研究某个人、公司或话题时可用下列只读动作，都需要用户已在专用浏览器登录该站（公开职位除外）；遇到 `NEED_LOGIN` 按上面的规则停下：
   - LinkedIn：`profile <主页链接或 handle>` 读个人主页（头衔、地点、简介、经历、教育）；`posts <主页链接或 handle>` 看此人最近的帖子及点赞/评论/转发数（只支持个人 /in/，不支持公司帖子）；`company <公司页链接或名称>` 读公司页（行业、规模、总部、成立年份、官网、关注数、简介）；`feed` 看用户自己的首页动态。`read <链接>` 遇到 /in/ 或 /company/ 链接会自动走 profile/company，帖子 /posts/、文章 /pulse/ 仍走网页读取。
   - `linkedin people <关键词>` 搜人：每次调用都计入 LinkedIn 每月的人脉搜索商业额度，默认 3 条、最多 10 条。已知主页链接就直接用 profile；不要为了确认身份反复搜，也不要批量搜。
-  - X：`search` 可加 `--sort latest`（默认 top）、`--from <handle>`、`--has media|images|videos|links|replies`、`--exclude replies|retweets|media|links`、`--top N`（按互动量挑前 N 条）；查询里的 X 运算符（`"短语"`、`OR`、`lang:en`、`since:2026-01-01`）原样生效；这些筛选只在站内生效，`backend: public-web` 的结果不受筛选。`tweets` 和 `thread` 也支持 `--top N`，`thread` 支持 `--limit`（默认 50）。点赞、转发、回复、浏览数在 `raw` 里。
+  - X：`search` 可加 `--sort latest`（默认 top）、`--from <handle>`、`--has media|images|videos|links|replies`、`--exclude replies|retweets|media|links`、`--top N`（按互动量挑前 N 条）；查询里的 X 运算符（`"短语"`、`OR`、`lang:en`、`since:2026-01-01`）原样生效；这些筛选只在站内生效，`backend: public-web` 的结果不受筛选。`tweets` 和 `thread` 也支持 `--top N`，`thread` 支持 `--limit`（默认 50）。每次上限：`search`、`tweets` 最多 100 条，`thread` 最多 200 条。点赞、转发、回复、浏览数在 `raw` 里。
   - X：`article <帖子链接/ID 或 x.com/i/article/<id>>` 读长文 Article 全文（Markdown）；`trending` 看当前账号所在地区的趋势话题；`list <列表 ID 或 x.com/i/lists/<id>>` 读列表时间线；`followers` / `following <handle>` 看关注关系（默认 5 条、最多 100 条，按需少量取）。
 - 各平台公开能做什么、Reach 补什么，见 [能力边界](references/capabilities.md)：用户问"能查什么/查得全吗"或要判断结果完整度时读它。
 

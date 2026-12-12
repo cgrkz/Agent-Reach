@@ -6,6 +6,7 @@ extension + local daemon. Agent Reach uses one shared, Reach-owned browser profi
 """
 
 import json
+from typing import Optional
 
 OPENCLI_EXTENSION_ID = "ildkmabpimmkaediidaifkhjpohdnifk"
 OPENCLI_EXTENSION_URL = (
@@ -94,25 +95,81 @@ def opencli_call(site: str, args, *, timeout: float, login_hint: str = ""):
 
 
 # Runs in Node next to OpenCLI. The page script arrives on stdin so it never
-# shows up in process listings or hits argv length limits. One ephemeral
-# background tab per call, released afterwards, like an OpenCLI read adapter.
+# shows up in process listings or hits argv length limits.
+#   fresh: one ephemeral background tab per call, released afterwards.
+#   reuse: a warm tab kept for this query slot; no page load when it already
+#          shows a real page of the same site (the script then fetches what it
+#          needs from there). Otherwise the tab loads `url` first.
+#   load:  the warm tab, always loading `url` first.
+# The script's __NAVIGATED__ token says whether `url` was just loaded.
 _PAGE_RUNNER = """
 import { randomUUID } from 'node:crypto';
 const { Page } = await import(process.argv[1]);
-const [, , profile, url, site] = process.argv;
+const [, , profile, url, site, mode = 'fresh', session = ''] = process.argv;
 let code = '';
 for await (const chunk of process.stdin) code += chunk;
-const page = new Page(`site:${site}:${randomUUID()}`, undefined, profile, 'background', 'adapter');
-let out;
+const page = new Page(mode === 'fresh' || !session ? `site:${site}:${randomUUID()}` : session,
+                      undefined, profile, 'background', 'adapter');
+let out, navigated = false;
 try {
-  await page.goto(url);
-  let data = await page.evaluate(code);
+  let here = '';
+  if (mode === 'reuse') {
+    try { here = String(await page.evaluate('location.href')); } catch (e) { here = ''; }
+  }
+  let reuse = false;
+  try {
+    const at = new URL(here), want = new URL(url);
+    reuse = at.origin === want.origin && !/\\.(?:txt|json|xml)$/i.test(at.pathname);
+  } catch (e) { reuse = false; }
+  if (!reuse) { await page.goto(url); navigated = true; }
+  let data = await page.evaluate(code.split('__NAVIGATED__').join(String(navigated)));
   if (data && typeof data === 'object' && !Array.isArray(data) && 'session' in data && 'data' in data) data = data.data;
-  out = { ok: true, data };
+  out = { ok: true, data, navigated };
 } catch (error) {
   out = { ok: false, error: { code: String(error?.code || ''), message: String(error?.message || error) } };
 } finally {
-  await page.closeWindow?.().catch(() => {});
+  if (mode === 'fresh') await page.closeWindow?.().catch(() => {});
+}
+process.stdout.write(JSON.stringify(out));
+"""
+
+# Runs one OpenCLI [read] adapter on a warm tab of its site, so a repeat call
+# needs no new tab and no page load. `stop` = [marker, n, answer] gives the
+# adapter `answer` instead of running its (n+1)-th and later page.evaluate calls
+# whose code contains `marker`: the caller passes an answer that the adapter reads
+# as "no more pages". X's thread adapter, for one, always walks up to 5
+# TweetDetail pages even when one is enough (the requested post is on the first).
+_ADAPTER_RUNNER = """
+const [, pageUrl, registryUrl, adapterUrl, profile, session, site, name, kwargsJson, stopJson] = process.argv;
+const { Page } = await import(pageUrl);
+const { getRegistry } = await import(registryUrl);
+let out;
+try {
+  await import(adapterUrl);
+  const cmd = getRegistry().get(`${site}/${name}`);
+  if (!cmd || typeof cmd.func !== 'function') throw Object.assign(new Error(`no OpenCLI adapter ${site}/${name}`), { code: 'ADAPTER_LOAD' });
+  if (cmd.access !== 'read') throw Object.assign(new Error(`${site}/${name} is not a read command`), { code: 'ARGUMENT' });
+  const page = new Page(session, undefined, profile, 'background', 'adapter');
+  let here = '';
+  try { here = String(await page.evaluate('location.href')); } catch (e) { here = ''; }
+  const domain = String(cmd.domain || '');
+  let onSite = false;
+  try { const h = new URL(here).hostname; onSite = !!domain && (h === domain || h.endsWith('.' + domain)); } catch (e) { onSite = false; }
+  if (!onSite) await page.goto(`https://${domain}/`);
+  const [marker, limit, enough = null] = JSON.parse(stopJson || '[]');
+  let seen = 0;
+  const proxy = new Proxy(page, { get(target, prop) {
+    if (prop === 'evaluate' && marker) return async (code, ...rest) => {
+      if (String(code).includes(marker) && ++seen > Number(limit)) return enough;
+      return target.evaluate(code, ...rest);
+    };
+    const value = target[prop];
+    return typeof value === 'function' ? value.bind(target) : value;
+  } });
+  const data = await cmd.func(proxy, JSON.parse(kwargsJson));
+  out = { ok: true, data };
+} catch (error) {
+  out = { ok: false, error: { code: String(error?.code || ''), message: String(error?.message || error), hint: error?.hint ? String(error.hint) : undefined } };
 }
 process.stdout.write(JSON.stringify(out));
 """
@@ -139,7 +196,15 @@ def opencli_page_api_available() -> bool:
         return False
 
 
-def opencli_page_eval(site: str, url: str, script: str, *, timeout: float, login_hint: str = ""):
+def _warm_session(site: str) -> str:
+    """The warm tab of the query slot this process holds, so parallel queries never share a tab."""
+    from agent_reach.runtime.browser_binding import held_site_slot
+
+    return f"site:{site}:warm{held_site_slot(site)}"
+
+
+def opencli_page_eval(site: str, url: str, script: str, *, timeout: float, login_hint: str = "",
+                      mode: str = "fresh"):
     """Open `url` in the Agent Reach browser and return what `script` evaluates to there.
 
     For when an OpenCLI adapter's own request path is blocked but the page
@@ -155,7 +220,13 @@ def opencli_page_eval(site: str, url: str, script: str, *, timeout: float, login
     node, module = _page_module()
     if module is None:
         raise ReachError(NEED_SETUP, "This OpenCLI version does not expose its Page API")
-    cmd = [node, "--input-type=module", "-e", _PAGE_RUNNER, module.as_uri(), env["OPENCLI_PROFILE"], url, site]
+    if mode not in ("fresh", "reuse", "load"):
+        raise ValueError(f"unknown page mode {mode!r}")
+    from agent_reach.runtime.browser_binding import warm_tabs_enabled
+    if not warm_tabs_enabled():
+        mode = "fresh"
+    cmd = [node, "--input-type=module", "-e", _PAGE_RUNNER, module.as_uri(), env["OPENCLI_PROFILE"], url, site,
+           mode, _warm_session(site) if mode != "fresh" else ""]
     try:
         out = run_cmd(cmd, timeout=timeout, env=env, label="opencli", input_data=script)
     except CommandFailed as exc:
@@ -166,6 +237,64 @@ def opencli_page_eval(site: str, url: str, script: str, *, timeout: float, login
         raise _opencli_error(out, login_hint, site) from None
     if not isinstance(data, dict) or data.get("ok") is not True:
         # JSON is YAML, so the runner's error object goes through the same mapping as adapters'.
+        raise _opencli_error(json.dumps(data if isinstance(data, dict) else {"ok": False}), login_hint, site)
+    from agent_reach.runtime import browser
+    browser.save_session()
+    return data.get("data")
+
+
+def _adapter_module(site: str, name: str):
+    """(node, Page module, registry module, adapter module) of the installed OpenCLI, or None."""
+    from agent_reach.runtime.result import ReachError
+
+    try:
+        node, page = _page_module()
+    except ReachError:
+        return None
+    if page is None:
+        return None
+    root = page.parents[3]
+    registry, adapter = root / "dist" / "src" / "registry.js", root / "clis" / site / f"{name}.js"
+    if not (registry.is_file() and adapter.is_file()):
+        return None
+    return node, page, registry, adapter
+
+
+def opencli_adapter_available(site: str, name: str) -> bool:
+    """True when `opencli_warm_adapter` can run `site/name`; False with warm tabs turned off."""
+    from agent_reach.runtime.browser_binding import warm_tabs_enabled
+
+    return warm_tabs_enabled() and _adapter_module(site, name) is not None
+
+
+def opencli_warm_adapter(site: str, name: str, kwargs: dict, *, timeout: float, login_hint: str = "",
+                         stop: Optional[tuple] = None):
+    """Run OpenCLI's [read] adapter `site/name` on the query slot's warm tab and return its rows.
+
+    `stop=(marker, n, answer)` lets only the first n page evaluations whose code
+    contains `marker` through; later ones get `answer` (see _ADAPTER_RUNNER).
+    The runner refuses non-read commands.
+    """
+    from agent_reach.runtime.browser_binding import environment
+    from agent_reach.runtime.result import NEED_SETUP, ReachError
+    from agent_reach.runtime.run import CommandFailed, run_cmd
+
+    env = environment(site)
+    found = _adapter_module(site, name)
+    if found is None:
+        raise ReachError(NEED_SETUP, f"This OpenCLI version does not expose the {site} {name} adapter")
+    node, page, registry, adapter = found
+    cmd = [node, "--input-type=module", "-e", _ADAPTER_RUNNER, page.as_uri(), registry.as_uri(), adapter.as_uri(),
+           env["OPENCLI_PROFILE"], _warm_session(site), site, name, json.dumps(kwargs), json.dumps(list(stop or ()))]
+    try:
+        out = run_cmd(cmd, timeout=timeout, env=env, label="opencli")
+    except CommandFailed as exc:
+        raise _opencli_error(exc.stdout or exc.stderr, login_hint, site) from None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        raise _opencli_error(out, login_hint, site) from None
+    if not isinstance(data, dict) or data.get("ok") is not True:
         raise _opencli_error(json.dumps(data if isinstance(data, dict) else {"ok": False}), login_hint, site)
     from agent_reach.runtime import browser
     browser.save_session()

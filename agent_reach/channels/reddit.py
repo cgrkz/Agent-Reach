@@ -76,7 +76,7 @@ def _reddit(args, timeout: float) -> list:
 # page's own "load more" partials. No JSON API is called.
 _SEARCH_JS = r"""
 (async () => {
-  const LIMIT = __LIMIT__, QUERY = __QUERY__, EXTRA_PAGES = __PAGES__;
+  const LIMIT = __LIMIT__, QUERY = __QUERY__, EXTRA_PAGES = __PAGES__, PAGE = __PAGE__;
   // Plain cards and cards with a matching-text preview carry the same fields.
   const CARDS = '[data-testid="search-post-unit"], [data-testid="search-post-with-content-preview"]';
   const origin = location.origin;
@@ -140,21 +140,33 @@ _SEARCH_JS = r"""
     }
     return '';
   }
-  const units = collect(document);
+  // A warm tab already on Reddit fetches the search page instead of loading it.
+  let root = document, path = location.pathname;
+  if (!__NAVIGATED__) {
+    let response, html;
+    try {
+      response = await fetch(PAGE, { credentials: 'include' });
+      html = await response.text();
+    } catch (e) { return { kind: 'need-page', detail: 'network error' }; }
+    if (response.status === 429) return { kind: 'rate-limited' };
+    if (!response.ok || /blocked by network security/i.test(html)) return { kind: 'need-page', detail: 'HTTP ' + response.status };
+    root = new DOMParser().parseFromString(html, 'text/html');
+    path = new URL(response.url, origin).pathname;
+  }
+  const units = collect(root);
   if (!units) {
-    const text = (document.body && (document.body.innerText || document.body.textContent)) || '';
+    const text = (root.body && (root.body.innerText || root.body.textContent)) || '';
     if (/blocked by network security/i.test(text)) return { kind: 'blocked' };
     if (/too many requests|whoa there, pardner/i.test(text)) return { kind: 'rate-limited' };
-    if (/\/login\/?$|\/account\/login/.test(location.pathname)) return { kind: 'login' };
+    if (/\/login\/?$|\/account\/login/.test(path)) return { kind: 'login' };
     // Normal Reddit pages embed a reCAPTCHA frame for the login dialog, so only a
     // challenge form or a challenge page title counts as a verification wall.
-    if (document.querySelector('#challenge-form')
-        || /just a moment|security verification|prove your humanity/i.test(document.title)) return { kind: 'challenge' };
+    if (root.querySelector('#challenge-form')
+        || /just a moment|security verification|prove your humanity/i.test(root.title)) return { kind: 'challenge' };
     if (/no (?:results|posts) found|couldn.t find any results/i.test(text)) return { kind: 'ok', rows: [], empty: true };
-    return { kind: 'malformed', detail: 'the search page showed no result cards', title: document.title };
+    return { kind: 'malformed', detail: 'the search page showed no result cards', title: root.title };
   }
   let partial = '';
-  let root = document;
   for (let page = 0; rows.length < LIMIT && page < EXTRA_PAGES; page++) {
     const next = nextPage(root);
     if (!next) break;
@@ -312,8 +324,21 @@ _SUBREDDIT_JS = r"""
     }
   }
   await fromListing();
-  if (rows.length < LIMIT) fromPage();
+  if (rows.length < LIMIT && __NAVIGATED__) {
+    fromPage();
+    // Reddit renders a few posts first and loads the rest on scroll. Scroll (read-only)
+    // until enough posts are there or two rounds bring nothing new.
+    for (let round = 0, idle = 0; rows.length < LIMIT && round < 8 && idle < 2; round++) {
+      const before = rows.length;
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      fromPage();
+      idle = rows.length > before ? 0 : idle + 1;
+    }
+  }
   if (rows.length) return { kind: 'ok', rows };
+  // A warm tab skipped the page load; without listing data, the page itself is needed.
+  if (!__NAVIGATED__) return { kind: 'need-page' };
   const text = (document.body && (document.body.innerText || document.body.textContent)) || '';
   if (/blocked by network security/i.test(text)) return { kind: 'blocked' };
   if (/too many requests|whoa there, pardner/i.test(text)) return { kind: 'rate-limited' };
@@ -508,6 +533,18 @@ def _page_error(result, what: str) -> ReachError:
     return ReachError(UPSTREAM_BROKEN, f"Reddit {what} returned an unexpected page" + (f": {detail}" if detail else ""))
 
 
+#: Results of a warm-tab attempt that a real page load may fix.
+_LOAD_RETRY_KINDS = frozenset({"need-page", "blocked", "html"})
+
+
+def _page_eval(url: str, script: str, *, timeout: float, mode: str):
+    """Run a page script on a warm Reddit tab; reload the page once if the shortcut did not work."""
+    result = opencli_page_eval("reddit", url, script, timeout=timeout, login_hint=_REDDIT_LOGIN_HINT, mode=mode)
+    if mode == "reuse" and isinstance(result, dict) and result.get("kind") in _LOAD_RETRY_KINDS:
+        result = opencli_page_eval("reddit", url, script, timeout=timeout, login_hint=_REDDIT_LOGIN_HINT, mode="load")
+    return result
+
+
 def _search_url(query: str, sort: str, time: str, subreddit: str) -> str:
     params = {"q": query, "type": "posts", "sort": sort, "t": time}
     base = "https://www.reddit.com"
@@ -621,9 +658,9 @@ class RedditChannel(Channel):
             if subreddit:
                 args += ["--subreddit", subreddit]
             return [_post_item(i["raw"]) for i in _reddit(args, timeout)][:limit]
-        script = _fill(_SEARCH_JS, limit=limit, query=query, pages=_SEARCH_EXTRA_PAGES)
-        result = opencli_page_eval("reddit", _search_url(query, sort, time, subreddit), script,
-                                   timeout=timeout, login_hint=_REDDIT_LOGIN_HINT)
+        url = _search_url(query, sort, time, subreddit)
+        script = _fill(_SEARCH_JS, limit=limit, query=query, pages=_SEARCH_EXTRA_PAGES, page=url)
+        result = _page_eval(url, script, timeout=timeout, mode="reuse")
         if not isinstance(result, dict) or result.get("kind") != "ok":
             raise _page_error(result, "search page")
         rows = [r for r in result.get("rows") or [] if isinstance(r, dict)]
@@ -639,7 +676,8 @@ class RedditChannel(Channel):
             return self._adapter_read(pid or str(target).strip(), comments, sort, timeout)
         script = _fill(_READ_JS, post_id=pid, sort=sort, limit=min(500, max(100, comments * 3)), depth=6,
                        comment_chars=_COMMENT_CHARS, selftext_chars=_SELFTEXT_CHARS)
-        result = opencli_page_eval("reddit", page, script, timeout=timeout, login_hint=_REDDIT_LOGIN_HINT)
+        # A known post id needs only some Reddit page to fetch from; a share link must be followed.
+        result = _page_eval(page, script, timeout=timeout, mode="reuse" if pid else "load")
         if not isinstance(result, dict) or result.get("kind") != "ok":
             raise _page_error(result, "post request")
         return [read_item(result, comments=comments, sort=sort)]
@@ -671,8 +709,9 @@ class RedditChannel(Channel):
                 args += ["--time", time]
             return [_post_item(i["raw"]) for i in _reddit(args, timeout)][:limit]
         script = _fill(_SUBREDDIT_JS, limit=limit, name=sub, sort=sort, time=time, chars=_LISTING_TEXT_CHARS)
-        result = opencli_page_eval("reddit", _subreddit_url(sub, sort, time), script,
-                                   timeout=timeout, login_hint=_REDDIT_LOGIN_HINT)
+        # Hot and top come from listing data any Reddit page can fetch; other sorts need the page.
+        result = _page_eval(_subreddit_url(sub, sort, time), script, timeout=timeout,
+                            mode="reuse" if sort in ("hot", "top") else "load")
         if isinstance(result, dict) and result.get("kind") == "no-subreddit":
             raise ReachError(NOT_FOUND, f"r/{sub} was not found: it does not exist, or is private or banned")
         if not isinstance(result, dict) or result.get("kind") != "ok":

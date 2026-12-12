@@ -13,10 +13,12 @@ from typing import Optional
 from urllib.parse import quote, urlsplit
 
 from agent_reach.backends.opencli import (
+    opencli_adapter_available,
     opencli_call,
     opencli_items,
     opencli_page_api_available,
     opencli_page_eval,
+    opencli_warm_adapter,
 )
 from agent_reach.runtime.result import (
     BAD_INPUT,
@@ -54,7 +56,11 @@ _NOT_HANDLES = frozenset({"i", "home", "explore", "search", "notifications", "me
 READ_COMMANDS = frozenset({"search", "thread", "profile", "tweets", "article", "trending", "list-tweets",
                            "followers", "following"})
 #: Upper bounds that keep account-list and list-timeline reads low-volume.
-LIMITS = {"trending": 50, "list": 100, "followers": 100, "following": 100}
+#: Upper limits per action. A search for 100 posts takes about 8 s, one for 200
+#: took 14-21 s of the 30 s budget, and larger ones ran past it: the timeout
+#: then paused X search for every agent. A thread reads at most 5 pages.
+LIMITS = {"search": 100, "tweets": 100, "thread": 200, "trending": 50, "list": 100, "followers": 100,
+          "following": 100}
 
 # X removed the data-testid hooks OpenCLI 2.1.0's followers/following/trending
 # adapters wait for ("Selector not found: [data-testid=primaryColumn]",
@@ -221,6 +227,37 @@ def _account_item(row: dict) -> dict:
                      text=f"{name} (@{handle})" + (f"\n{bio}" if bio else ""), raw=row)
 
 
+#: Posts X returns per TweetDetail page, roughly (30–40 seen); sizes thread reads.
+_THREAD_PAGE_POSTS = 25
+
+
+def _thread_pages(limit: int) -> int:
+    """TweetDetail pages to read for `limit` posts: OpenCLI's adapter always reads up to 5."""
+    return max(1, min(5, -(-int(limit) // _THREAD_PAGE_POSTS)))
+
+
+#: What the warm-tab runner answers for a TweetDetail page past the wanted
+#: number: a page with no posts and no cursor, which ends the adapter's loop
+#: whether or not it already has posts.
+_NO_MORE_PAGES = {"data": {}}
+
+
+def _thread_rows(tweet_id: str, *, limit: int, top: int, pages: int, timeout: float) -> tuple:
+    """(rows, answered) of OpenCLI's `twitter thread`, on the warm X tab, stopping after `pages` TweetDetail pages.
+
+    `answered` is True when the rows are X's own signed-in answer, so a missing
+    post really is missing; the CLI path cannot tell that from a broken read.
+    The warm-tab runner refuses any adapter OpenCLI does not mark as a read command.
+    """
+    if opencli_adapter_available("twitter", "thread"):
+        data = opencli_warm_adapter("twitter", "thread", {"tweet-id": tweet_id, "limit": limit, "top-by-engagement": top},
+                                    timeout=timeout, login_hint=_TWITTER_LOGIN_HINT,
+                                    stop=("/TweetDetail", pages, _NO_MORE_PAGES))
+        return opencli_items(data), True
+    return opencli_items(opencli_call("twitter", _top(["thread", tweet_id, "--limit", str(limit)], top),
+                                      timeout=timeout, login_hint=_TWITTER_LOGIN_HINT)), False
+
+
 def _status_id(target: str) -> Optional[str]:
     """The post id of an x.com/twitter.com status link or a bare numeric id, else None."""
     target = str(target).strip()
@@ -355,7 +392,7 @@ class TwitterChannel(Channel):
             "--exclude/--top apply on X itself; a public-web result (backend public-web) ignores them",
             (
                 Param("query", "what to search for"),
-                Param("limit", "max results", required=False, type=int, default=5),
+                Param("limit", f"max results (1-{LIMITS['search']})", required=False, type=int, default=5),
                 Param("sort", "top (default) or latest", required=False, default="top"),
                 Param("from", "only posts by this handle", required=False),
                 Param("has", "only posts with: " + "|".join(SEARCH_HAS), required=False),
@@ -385,7 +422,7 @@ class TwitterChannel(Channel):
             "A user's recent tweets",
             (
                 Param("username", "handle without @"),
-                Param("limit", "max tweets", required=False, type=int, default=5),
+                Param("limit", f"max tweets (1-{LIMITS['tweets']})", required=False, type=int, default=5),
                 Param("top", _TOP_HELP, required=False, type=int, default=0),
             ),
             (("opencli", "_opencli_tweets"),),
@@ -395,7 +432,7 @@ class TwitterChannel(Channel):
             "A tweet with its replies",
             (
                 Param("target", "tweet id or link"),
-                Param("limit", "max posts in the thread", required=False, type=int, default=50),
+                Param("limit", f"max posts in the thread (1-{LIMITS['thread']})", required=False, type=int, default=50),
                 Param("top", _TOP_HELP, required=False, type=int, default=0),
             ),
             (("opencli", "_opencli_thread"),),
@@ -514,13 +551,18 @@ class TwitterChannel(Channel):
         if tweet_id is None:
             raise ReachError(BAD_INPUT, "target must be an x.com/twitter.com post link or a post id")
         # `thread` returns the conversation: parents first, then the post, then replies.
-        rows = opencli_items(opencli_call("twitter", ["thread", tweet_id], timeout=timeout,
-                                          login_hint=_TWITTER_LOGIN_HINT))
+        # The post is always on the first TweetDetail page, so one page is enough.
+        rows, answered = _thread_rows(tweet_id, limit=50, top=0, pages=1, timeout=timeout)
         post = next((row for row in rows if str((row.get("raw") or {}).get("id")) == tweet_id), None)
+        if post is None and answered:
+            # X's signed-in answer has an empty entry for this id: deleted, from a
+            # protected or suspended account, or never posted.
+            raise ReachError(NOT_FOUND, f"X has no visible post with id {tweet_id}: it was deleted, "
+                                        "is from a protected or suspended account, or never existed")
         if post is None:
-            # X answered, but without this post (deleted, withheld, or never existed).
-            # That says nothing about the tool's health, so it is not paused; the
-            # checked public page then decides between "not found" and readable.
+            # The CLI answered without this post. That says nothing about the tool's
+            # health, so it is not paused; the checked public page then decides
+            # between "not found" and readable.
             raise ContentError(UPSTREAM_BROKEN, f"X returned no post with id {tweet_id}")
         return [_post_item(post)]
 
@@ -535,7 +577,12 @@ class TwitterChannel(Channel):
 
     def _opencli_thread(self, *, target: str, timeout: float, limit: int = 50, top: int = 0) -> list:
         tweet_id = _status_id(target) or str(target).rstrip("/").split("/")[-1].split("?")[0]
-        return [_post_item(item) for item in _x(_top(["thread", tweet_id, "--limit", str(limit)], top), timeout)]
+        rows, answered = _thread_rows(tweet_id, limit=limit, top=top, pages=_thread_pages(limit), timeout=timeout)
+        if not rows and answered:
+            raise ReachError(NOT_FOUND, f"X has no visible post with id {tweet_id}")
+        if not rows:
+            raise ReachError(UPSTREAM_BROKEN, "OpenCLI finished but returned no items")
+        return [_post_item(item) for item in rows[:limit]]
 
     def _opencli_article(self, *, target: str, timeout: float) -> list:
         arg = _article_target(target)

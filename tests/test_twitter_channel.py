@@ -65,7 +65,7 @@ def test_status_id(target, expected):
 def test_read_returns_the_requested_post_not_the_conversation_root(added, opencli):
     out = run_action(TwitterChannel(), "read", {"target": WRONG_USER_URL})
     assert out["ok"] and out["backend"] == "opencli"
-    assert opencli.calls == [("twitter", ["thread", REPLY_ID])]
+    assert opencli.calls == [("twitter", ["thread", REPLY_ID, "--limit", "50"])]
     [item] = out["items"]
     assert item["author"] == "elonmusk"
     assert item["url"] == f"https://x.com/elonmusk/status/{REPLY_ID}"

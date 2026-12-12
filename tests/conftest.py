@@ -105,6 +105,8 @@ def isolated_home(tmp_path, monkeypatch):
                 pytest.fail("Unmocked pip install would download real dependencies during a unit test")
             if executable.name in {"opencli", "opencli.cmd"} and "--version" not in argv and home not in executable.resolve().parents:
                 pytest.fail("Unmocked OpenCLI command would touch the user's Bridge daemon")
+            if executable.name in {"node", "node.exe"} and "--input-type=module" in argv:
+                pytest.fail("Unmocked OpenCLI page/adapter runner would drive the user's Agent Reach browser")
         return original_popen(argv, *args, **kwargs)
     monkeypatch.setattr(subprocess, "Popen", local_commands_only)
 

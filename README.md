@@ -22,9 +22,12 @@ A stress test of 1.6.2 on X, Reddit and LinkedIn found:
 - A site's own "not found" is final; it no longer falls back to a page reader that would dress it up as content.
 - Missing X accounts and missing subreddits return `NOT_FOUND`. Impossible handles return `BAD_INPUT` before any request.
 - A missing login falls back to the checked public page where one exists, for example LinkedIn job pages.
+- One oversized or failing call no longer stalls the site for everyone:
+  - X search and account timelines take up to 100 posts per call, threads up to 200. Larger calls ran past the 30 s budget, and the timeout then paused X for every agent.
+  - A failed LinkedIn job read no longer pauses profile and company reads; each page kind has its own pause.
 
 **X**
-- `twitter read <link>`: the requested post (not the thread root), with author, text and an ISO timestamp. `agent-reach read <x.com link>` uses it.
+- `twitter read <link>`: the requested post (not the thread root), with author, text and an ISO timestamp. `agent-reach read <x.com link>` uses it. A deleted, protected or never-posted id is `NOT_FOUND`.
 - `twitter profile`: url, handle and a text summary (bio, location, join date, counts) are filled.
 - `twitter search`: `--sort top|latest`, `--from`, `--has`, `--exclude`, `--top N` (re-rank by engagement). X operators (`since:`, `lang:`, quotes, `OR`) pass through.
 - `twitter thread --limit/--top`, `twitter tweets --top`.
@@ -37,7 +40,7 @@ A stress test of 1.6.2 on X, Reddit and LinkedIn found:
   - up to 200 comments (`--comments`, `--sort best|top|new|controversial|old|qa`), parents kept;
   - title, url, author, date, score, comment count and upvote ratio filled;
   - share links (`/r/<sub>/s/<code>`) followed.
-- `reddit subreddit` reads the community page. Reddit blocks `/hot.json`, `/new.json` and `/rising.json` on some networks even when you're signed in. Options: `--sort hot|new|top|rising|controversial`, `--time`.
+- `reddit subreddit` reads the community's listing data, or the community page for sorts Reddit blocks (`/new.json` and `/rising.json` are refused on some networks even when you're signed in). On the page it scrolls until it has `--limit` posts. Options: `--sort hot|new|top|rising|controversial`, `--time`.
 
 **LinkedIn**
 - `agent-reach read <url>` routing:
@@ -53,19 +56,28 @@ A stress test of 1.6.2 on X, Reddit and LinkedIn found:
   - `people` (each call counts against LinkedIn's monthly commercial-use limit)
 
 **Speed**
-- X, Reddit and LinkedIn each keep one warm OpenCLI tab (`OPENCLI_SITE_SLOTS=<site>:1`), so repeat calls skip the tab and page load.
+- Warm tabs: X, Reddit and LinkedIn keep two OpenCLI tabs each, one per query slot (`OPENCLI_SITE_SLOTS=<site>:2`). Repeat calls skip opening a tab and loading the page. A second query on the same site gets its own tab instead of queueing for the first one's.
+- No page load where none is needed:
+  - Reddit post reads, searches and hot/top listings run on a kept Reddit tab and fetch the data from the page already open.
+  - X post reads and threads run OpenCLI's thread reader on a kept X tab. Post reads stop after the first page of the conversation; OpenCLI always reads up to five.
+  - If the shortcut fails, the page is loaded as before.
 - Two searches on the same site start 5 s apart instead of 10 s.
 
-Measured sequentially on warm tabs, signed in, macOS:
+Measured sequentially on warm tabs, signed in, macOS. "First call" is the first one after the browser starts, which loads the page.
 
 | Task | 1.6.2 | this fork |
 |---|---|---|
-| X search, back-to-back | 10–11 s | 3.5–4.5 s |
-| Reddit search, back-to-back | 10–11 s | 3.5–5 s |
+| X search, back-to-back | 10–11 s | 3.3–5 s |
+| X post read | 7.7–9 s | 0.7–1.2 s (first call 3 s) |
+| X thread, 20 posts | – | 1.3 s |
 | X posts from one account | 3.4 s | 1.6 s |
-| X post read | 7.7–9 s | 5–6.7 s |
-| Subreddit listing | 8.9 s | 3.7–5.3 s |
-| Missing subreddit | 19 s, wrong error | 3.7 s, `NOT_FOUND` |
+| Reddit search, back-to-back | 10–11 s | 2–5.5 s |
+| Reddit post with 50 comments | – | 0.7–0.9 s (first call 4.5 s) |
+| Subreddit, hot or top | 8.9 s | 1.1–1.8 s |
+| Subreddit, newest 25 posts | – | 3.6–5.2 s |
+| Missing subreddit | 19 s, wrong error | 4.2 s, `NOT_FOUND` |
+| Missing X post | slow `UPSTREAM_BROKEN` | 0.7–2.4 s, `NOT_FOUND` |
+| Two X post reads during a long X search | 30 s timeouts, then X paused for everyone | 3.3–3.7 s |
 
 ## Install
 
@@ -92,15 +104,17 @@ Don't run `agent-reach update` on this fork. It installs the official release an
 | Variable | Default | Effect |
 |---|---|---|
 | `AGENT_REACH_SEARCH_INTERVAL` | `5` | Seconds between two searches on the same site. |
-| `AGENT_REACH_WARM_TABS` | on | `0` gives every call a new tab (upstream behaviour). |
+| `AGENT_REACH_WARM_TABS` | on | `0` gives every call a new tab and a page load (upstream behaviour). |
 | `OPENCLI_SITE_SLOTS` | unset | Your own OpenCLI pool wins over the warm-tab default. |
 
 ## Known limits
 
 - Reddit search returns at most about 100 posts per query, as snippets rather than full bodies. Use `reddit read` for the full post.
+- Reddit search with `--sort top` or `--sort comments` uses Reddit's own ranking. For multi-word queries this can return off-topic posts, so prefer `--sort relevance` (the default) or quote the phrase.
 - Reddit read does not expand "load more comments" links.
 - X followers and following stop when X stops loading more, at around 30 accounts.
 - OpenCLI's LinkedIn job reader fails on some listings. The public job page is used instead.
+- OpenCLI's LinkedIn `posts` and `feed` parsers are rough: post dates can be wrong (taken from the headline), links are often missing, and `feed` can include suggestion widgets.
 - Facebook and the other upstream channels are unchanged and untested here.
 - Needs OpenCLI 2.x (tested with 2.1.0) and its Page API.
 
@@ -110,7 +124,7 @@ Don't run `agent-reach update` on this fork. It installs the official release an
 uv run --extra dev pytest -q
 ```
 
-This runs about 870 unit tests, all mocked, so no site is contacted. Live results come from manual stress runs.
+This runs about 890 unit tests, all mocked, so no site is contacted. Live results come from manual stress runs.
 
 ---
 

@@ -56,6 +56,13 @@ def environment(channel: str):
 WARM_TAB_SITES = frozenset({"twitter", "reddit", "linkedin"})
 
 
+def warm_tabs_enabled() -> bool:
+    """False when AGENT_REACH_WARM_TABS turns warm tabs off: every call then gets a new tab."""
+    import os
+
+    return os.environ.get("AGENT_REACH_WARM_TABS", "").strip().lower() not in {"0", "false", "off", "no"}
+
+
 def warm_tab_slots(channel: str) -> str:
     """OPENCLI_SITE_SLOTS for one call; "" leaves OpenCLI's default (a new tab each call).
 
@@ -64,13 +71,15 @@ def warm_tab_slots(channel: str) -> str:
     import os
 
     own = os.environ.get("OPENCLI_SITE_SLOTS", "").strip()
-    if os.environ.get("AGENT_REACH_WARM_TABS", "").strip().lower() in {"0", "false", "off", "no"}:
+    if not warm_tabs_enabled():
         return own
     if channel not in WARM_TAB_SITES:
         return own
     if any(entry.strip() == channel or entry.strip().startswith(channel + ":") for entry in own.split(",")):
         return own
-    return ",".join(p for p in (own, f"{channel}:1") if p)
+    # One warm tab per query slot: with fewer, a second query on the site waits
+    # inside OpenCLI for the first one's tab and spends its own timeout there.
+    return ",".join(p for p in (own, f"{channel}:{SITE_SLOTS}") if p)
 
 
 # One OS file lock per name: nonblocking `execution_lock`, or `wait_lock` that
@@ -121,6 +130,7 @@ def _try_any(names: List[str]) -> Optional[ExitStack]:
         stack = ExitStack()
         try:
             stack.enter_context(execution_lock(name))
+            stack.held_name = name  # which lock of the group this process got
             return stack
         except ReachError as exc:
             stack.close()
@@ -149,6 +159,15 @@ def wait_lock(name: str, wait: Optional[float] = None) -> Iterator[None]:
         yield
 
 
+#: Site slot index this process holds while a query runs (for its warm tab).
+_HELD_SITE_SLOTS: dict = {}
+
+
+def held_site_slot(site: str) -> int:
+    """The site slot this process holds for `site` (0 outside a query): one warm tab per slot."""
+    return _HELD_SITE_SLOTS.get(site, 0)
+
+
 def _browser_slots() -> List[str]:
     return [f"browser:slot:{i}" for i in range(BROWSER_SLOTS)]
 
@@ -163,8 +182,11 @@ def query_slot(site: str, clock=None) -> Iterator[None]:
         if clock is not None:
             clock.pause()
         try:
-            stack.enter_context(_wait_any([f"site:{site}:{i}" for i in range(SITE_SLOTS)], QUEUE_WAIT,
-                                          f"{site} already has {SITE_SLOTS} queries running in the shared browser"))
+            held = stack.enter_context(_wait_any([f"site:{site}:{i}" for i in range(SITE_SLOTS)], QUEUE_WAIT,
+                                                 f"{site} already has {SITE_SLOTS} queries running in the shared browser"))
+            name = getattr(held, "held_name", "")
+            _HELD_SITE_SLOTS[site] = int(name.rsplit(":", 1)[1]) if name else 0
+            stack.callback(_HELD_SITE_SLOTS.pop, site, None)
             stack.enter_context(_wait_any(_browser_slots(), QUEUE_WAIT, "The shared browser is full"))
         finally:
             if clock is not None:

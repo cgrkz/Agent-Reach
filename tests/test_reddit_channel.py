@@ -77,8 +77,8 @@ def _page(monkeypatch, result):
     from agent_reach.channels import reddit
     calls = []
 
-    def run(site, url, script, *, timeout, login_hint=""):
-        calls.append({"site": site, "url": url, "script": script})
+    def run(site, url, script, *, timeout, login_hint="", mode="fresh"):
+        calls.append({"site": site, "url": url, "script": script, "mode": mode})
         return result(url) if callable(result) else result
 
     monkeypatch.setattr(reddit, "opencli_page_api_available", lambda: True)
@@ -157,7 +157,8 @@ def test_blocked_site_search_still_falls_back_to_public_web(monkeypatch):
     monkeypatch.setattr(WebChannel, "_exa_search", Mock(return_value=[make_item(
         title="t", url="https://www.reddit.com/r/python/comments/abc/t", text="A public reddit thread body.")]))
     out = run_action(RedditChannel(), "search", {"query": "claude code", "limit": 2})
-    assert len(calls) == 1
+    # The warm tab tries first; a block there gets one real page load before giving up.
+    assert [c["mode"] for c in calls] == ["reuse", "load"]
     assert out["ok"] and out["backend"] == "public-web"
     assert out["meta"]["attempts"][0]["backend"] == "opencli"
 
@@ -501,7 +502,7 @@ def test_page_eval_runs_script_through_opencli_page_api(monkeypatch, tmp_path):
     assert data == {"kind": "ok", "rows": []}
     argv = seen["argv"]
     assert argv[:3] == ["/usr/bin/node", "--input-type=module", "-e"]
-    assert argv[4:] == [module.as_uri(), "ctx1", "https://www.reddit.com/search/?q=x", "reddit"]
+    assert argv[4:] == [module.as_uri(), "ctx1", "https://www.reddit.com/search/?q=x", "reddit", "fresh", ""]
     assert seen["input"] == "(() => 1)()"  # the page script goes over stdin, never argv
     assert "closeWindow" in argv[3] and "'background'" in argv[3]
     saved.assert_called_once()

@@ -283,8 +283,9 @@ def run_action(
             if limited:
                 raise ReachError(RATE_LIMITED, limited["message"])
             paced = False
+            health = channel.health_key(action_name, clean)
             for label, method_name in backends:
-                paused = backend_pause(channel, action_name, label) if not only_backend else None
+                paused = backend_pause(channel, health, label) if not only_backend else None
                 if paused:
                     attempts.append({"backend": label, "result": paused["code"], "skipped": True,
                                      "retry_after_seconds": paused["retry_after_seconds"], "message": paused["message"]})
@@ -303,12 +304,12 @@ def run_action(
                     err = classify(exc)
                     attempts.append({"backend": label, "result": err.code, "message": err.message})
                     errors.append(err)
-                    _remember(channel, action_name, label, err)
+                    _remember(channel, health, label, err)
                     if err.code in FINAL_CODES:
                         break
                     continue
                 attempts.append({"backend": label, "result": "ok"})
-                _remember(channel, action_name, label, None)
+                _remember(channel, health, label, None)
                 return envelope(
                     channel=channel.name,
                     action=action_name,
