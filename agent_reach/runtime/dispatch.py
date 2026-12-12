@@ -15,10 +15,13 @@ from .clock import Clock, bind
 from .result import (
     BAD_INPUT,
     FINAL_CODES,
+    NEED_LOGIN,
     NEED_SETUP,
+    NOT_FOUND,
     RATE_LIMITED,
     TIMEOUT,
     UPSTREAM_BROKEN,
+    ContentError,
     ReachError,
     classify,
     envelope,
@@ -28,6 +31,10 @@ DEFAULT_TIMEOUT = 30.0
 BROWSER_SEARCH_INTERVAL = 10.0
 BACKEND_PAUSE_SECONDS = {TIMEOUT: 60, UPSTREAM_BROKEN: 120, NEED_SETUP: 60}
 RATE_LIMIT_SECONDS = 3600
+#: Site-tool failures after which a declared public-web route is still tried.
+#: A missing login is one: public pages need none. Every other final code
+#: (not found, bad input, rate limit, platform block, busy) stops here.
+PUBLIC_FALLBACK_CODES = frozenset({UPSTREAM_BROKEN, TIMEOUT, NEED_LOGIN})
 
 
 def find_action(channel: Channel, name: str) -> Optional[Action]:
@@ -119,7 +126,8 @@ def _remember(channel: Channel, action: str, backend: str, error: Optional[Reach
 
     def change(saved):
         health = saved.setdefault("backend_health", {}).setdefault(channel.name, {}).setdefault(action, {})
-        if error is None:
+        if error is None or isinstance(error, ContentError):
+            # A 404/block page is about the requested page; the backend itself worked.
             health.pop(backend, None)
         elif error.code in BACKEND_PAUSE_SECONDS:
             # Store diagnostics only; no query, result, Cookie, or upstream raw text.
@@ -187,6 +195,14 @@ def _pick_error(errors: List[ReachError]) -> ReachError:
     return errors[0]
 
 
+def _public_not_found(public: dict) -> Optional[ReachError]:
+    """The public page itself said the content does not exist."""
+    error = public.get("error") or {}
+    if public.get("ok") or error.get("code") != NOT_FOUND:
+        return None
+    return ReachError(NOT_FOUND, error.get("message") or "not found", hint=error.get("hint") or None)
+
+
 def _channel_added(channel: Channel) -> bool:
     """An added channel answers from its own site tools; public web search is only for channels not set up yet."""
     from .manage import is_added
@@ -227,6 +243,7 @@ def run_action(
     attempts: List[dict] = []
     errors: List[ReachError] = []
     cached_errors: List[ReachError] = []
+    public_missing: Optional[ReachError] = None
     try:
         limited = cooldown(channel.name)
         if limited:
@@ -238,7 +255,9 @@ def run_action(
             public = public_web.attempt(channel, action, clean, timeout=budget)
             if public is not None:
                 attempts.extend(public["meta"]["attempts"])
-                if public["ok"] or public_only:
+                # The site's own page saying "not found" is an answer: no browser
+                # or setup is started just to confirm it.
+                if public["ok"] or public_only or _public_not_found(public):
                     public["meta"]["elapsed_ms"] = elapsed()
                     return public
             elif public_only:
@@ -286,17 +305,19 @@ def run_action(
                     attempts=attempts,
                 )
         # Last resort for an added channel: every site backend failed (or is
-        # paused after failing) with a transient error, so the public-web
-        # route is tried once. This keeps the public-first rule (site tools
-        # stay preferred) while fixing the case where a logged-in channel
-        # reports failure even though the public path works (e.g. the site
-        # tool returns HTML instead of JSON). Explicit --backend selection and
-        # final errors (bad input, login wall, rate limit, platform block, ...)
-        # never fall back.
+        # paused after failing) with a transient error or a missing login, so
+        # the public-web route is tried once. This keeps the public-first rule
+        # (site tools stay preferred) while fixing the case where a logged-in
+        # channel reports failure even though the public path works (e.g. the
+        # site tool returns HTML instead of JSON, or needs a login the public
+        # page does not). The public result is content-checked: a 404, block or
+        # login page is never returned as success. Explicit --backend selection
+        # and the other final errors (not found, bad input, rate limit,
+        # platform block, ...) never fall back.
         failures = errors + cached_errors
         if (action.public_web and only_backend is None and not public_first and failures
-                and not any(e.code in FINAL_CODES for e in failures)
-                and any(e.code in (UPSTREAM_BROKEN, TIMEOUT) for e in failures)
+                and not any(e.code in FINAL_CODES - PUBLIC_FALLBACK_CODES for e in failures)
+                and any(e.code in PUBLIC_FALLBACK_CODES for e in failures)
                 and clock.remaining() > 0):
             public = public_web.attempt(channel, action, clean, timeout=clock.remaining())
             if public is not None:
@@ -307,11 +328,16 @@ def run_action(
                     public["meta"]["attempts"] = attempts
                     public["meta"]["elapsed_ms"] = elapsed()
                     return public
+                public_missing = _public_not_found(public)
     except ReachError as exc:
         errors.append(exc)
 
     errors = errors or cached_errors
     final = next((e for e in errors if e.code in FINAL_CODES), None)
+    if public_missing is not None and (final is None or final.code == NEED_LOGIN):
+        # The site tool only failed (or wanted a login) while the page itself
+        # says the content does not exist: that is the answer.
+        final = public_missing
     err = final or (_pick_error(errors) if errors else ReachError(BAD_INPUT, f"no backend named '{only_backend}'"))
     return envelope(
         channel=channel.name,

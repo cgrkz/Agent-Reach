@@ -89,7 +89,7 @@ def test_868_read_action_falls_back_to_public_read(monkeypatch):
     assert out["ok"] and out["backend"] == "public-web"
 
 
-@pytest.mark.parametrize("code", ["NEED_LOGIN", "RATE_LIMITED", "NOT_FOUND", "PLATFORM_BLOCKED"])
+@pytest.mark.parametrize("code", ["RATE_LIMITED", "NOT_FOUND", "PLATFORM_BLOCKED"])
 def test_868_final_codes_never_fall_back(monkeypatch, code):
     _added_reddit()
 
@@ -186,3 +186,85 @@ def test_868_paused_site_backend_still_falls_back(monkeypatch):
     assert len(calls) == 1
     assert out["ok"] and out["backend"] == "public-web"
     assert out["meta"]["attempts"][0]["skipped"] is True
+
+
+# ── a missing login falls back to the checked public route ──
+
+REDDIT_POST = "https://www.reddit.com/r/python/comments/abc/test_post"
+
+
+def test_missing_site_login_falls_back_to_public_route(monkeypatch):
+    _added_reddit()
+    monkeypatch.setattr(RedditChannel, "_opencli_search", Mock(side_effect=ReachError("NEED_LOGIN", "log in first")))
+    monkeypatch.setattr(WebChannel, "_exa_search", Mock(return_value=[
+        make_item(title="Python thread", url=REDDIT_POST, text="A public reddit thread about python testing.")]))
+    out = run_action(RedditChannel(), "search", {"query": "something", "limit": 2})
+    assert out["ok"] and out["backend"] == "public-web"
+    assert out["meta"]["attempts"][0] == {"backend": "opencli", "result": "NEED_LOGIN", "message": "log in first"}
+
+
+def test_missing_login_keeps_need_login_when_the_public_page_is_a_login_wall(monkeypatch):
+    _added_reddit()
+    monkeypatch.setattr(RedditChannel, "_opencli_read", Mock(side_effect=ReachError("NEED_LOGIN", "log in first")))
+    monkeypatch.setattr(WebChannel, "_jina_read", lambda self, **k: [make_item(
+        title="Log In | Reddit", url=REDDIT_POST, text="A sufficiently long public post body " * 5)])
+    out = run_action(RedditChannel(), "read", {"target": REDDIT_POST})
+    assert not out["ok"] and out["error"]["code"] == "NEED_LOGIN"
+
+
+# ── a site's error page is never a successful fallback ──
+
+REDDIT_BLOCK_PAGE = (
+    "Title: \n\nURL Source: https://www.reddit.com/r/ClaudeAI/comments/zzzzzz9/nonexistent_post/\n\n"
+    "Warning: Target URL returned error 403: Forbidden\n\nMarkdown Content:\n"
+    "You've been blocked by network security.\n\n"
+    "To continue, log in to your Reddit account or use your developer token\n\n"
+    "If you think you've been blocked by mistake, file a ticket below and we'll look into it.\n\n"
+    "[Log in](https://www.reddit.com/login/)[File a ticket](https://support.reddithelp.com/hc/en-us/requests/new)"
+)
+FAKE_POST = "https://www.reddit.com/r/ClaudeAI/comments/zzzzzz9/nonexistent_post/"
+
+
+def test_site_404_stays_not_found_and_never_reaches_public_web(monkeypatch):
+    from agent_reach.backends.opencli import _opencli_error
+    from agent_reach.channels import reddit
+
+    _added_reddit()
+
+    def opencli_call(site, args, **kwargs):
+        raise _opencli_error("ok: false\nerror:\n  code: EMPTY_RESULT\n"
+                             "  message: Reddit post zzzzzz9 is not accessible (HTTP 404). returned no data\n"
+                             "  help: The page structure may have changed, or you may need to log in\n", "")
+
+    monkeypatch.setattr(reddit, "opencli_call", opencli_call)
+    public = Mock(side_effect=AssertionError("a definitive 404 fell back to public web"))
+    monkeypatch.setattr(WebChannel, "_jina_read", public)
+    out = run_action(RedditChannel(), "read", {"target": FAKE_POST})
+    assert not out["ok"] and out["error"]["code"] == "NOT_FOUND"
+    assert "HTTP 404" in out["error"]["message"]
+    public.assert_not_called()
+
+
+def test_blocked_public_page_is_not_a_successful_fallback(monkeypatch):
+    _added_reddit()
+    monkeypatch.setattr(RedditChannel, "_opencli_read",
+                        Mock(side_effect=ReachError("UPSTREAM_BROKEN", "HTML instead of JSON")))
+    monkeypatch.setattr(WebChannel, "read", lambda self, url, timeout=30: REDDIT_BLOCK_PAGE)
+    monkeypatch.setattr("agent_reach.channels.web._exa_call", Mock(side_effect=ReachError("UPSTREAM_BROKEN", "Exa down")))
+    out = run_action(RedditChannel(), "read", {"target": FAKE_POST})
+    assert not out["ok"] and out["items"] == []
+    assert out["error"]["code"] == "UPSTREAM_BROKEN"
+    jina = next(a for a in out["meta"]["attempts"] if a["backend"] == "public-web/jina")
+    assert "block" in jina["message"] and "HTTP 403" in jina["message"]
+    # A block page describes the page, not Jina's health: Jina is not paused for later reads.
+    assert "jina" not in state.load().get("backend_health", {}).get("web", {}).get("read", {})
+
+
+def test_public_not_found_page_beats_an_ambiguous_site_failure(monkeypatch):
+    _added_reddit()
+    monkeypatch.setattr(RedditChannel, "_opencli_read",
+                        Mock(side_effect=ReachError("UPSTREAM_BROKEN", "OpenCLI finished but returned no items")))
+    monkeypatch.setattr(WebChannel, "_jina_read", lambda self, **k: [make_item(
+        title="Page not found | Reddit", url=FAKE_POST, text="Sorry, this page doesn't exist.")])
+    out = run_action(RedditChannel(), "read", {"target": FAKE_POST})
+    assert not out["ok"] and out["error"]["code"] == "NOT_FOUND"

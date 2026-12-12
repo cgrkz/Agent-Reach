@@ -92,6 +92,19 @@ class Channel(ABC):
     def validate_params(self, action: str, params: dict) -> None:
         """Reject site-specific invalid input before installation or session setup."""
 
+    def reads(self, url: str) -> bool:
+        """Whether `agent-reach read <url>` should use this channel's `read` action.
+
+        Defaults to every URL the channel handles; a channel whose `read` covers
+        only some pages (one post, one job) returns False for the rest, which
+        then go to the Web channel.
+        """
+        return self.can_handle(url)
+
+    def public_item(self, action: str, params: dict, item: dict) -> Optional[dict]:
+        """Check and shape one public-web item for `action`; None drops it as unusable."""
+        return item
+
     def on_add(self) -> None:
         """Extra setup after tools are installed (e.g. register an MCP server)."""
 

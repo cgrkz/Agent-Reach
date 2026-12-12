@@ -10,11 +10,14 @@ import json
 import re
 import time
 import urllib.request
+from urllib.parse import urlsplit
 
 from agent_reach.runtime.result import (
     BAD_INPUT,
+    NOT_FOUND,
     RATE_LIMITED,
     UPSTREAM_BROKEN,
+    ContentError,
     ReachError,
     make_item,
 )
@@ -65,6 +68,146 @@ def _is_antibot_page(body: bytes) -> bool:
         "ray id" in sample or "/cdn-cgi/challenge-platform/" in sample
     )
     return (jina_captcha_warning and challenge_structure) or cloudflare_block
+
+
+# ── error pages returned as if they were content ──
+#
+# A reader answers HTTP 200 for a site's 404 page, block page or login wall, so
+# "the reader returned text" is not proof that the page holds the content. The
+# checks below look at what the page says about itself (title, headings,
+# reported status, redirect target) and use body phrases only when the page is
+# short, so real pages that merely mention "404" or show a "Log in" link pass.
+
+#: Visible text (links, images and URLs reduced) at or below this length is "short".
+_SHORT_PAGE_CHARS = 1200
+_TITLE_SEP = re.compile(r"\s+[-|·–—/]\s+|\s*\|\s*|:\s+")
+_NF_TITLE = re.compile(
+    r"(?:(?:page|post|tweet|content|article|file|profile|account|user|video|note|repository|resource)\s+)?"
+    r"not\s+found"
+    r"|(?:http\s+)?(?:error\s*)?404(?:\s*(?:error|not\s+found|page(?:\s+not\s+found)?|\(not\s+found\)))?"
+    r"|(?:this\s+)?page\s+(?:does\s+not|doesn['’]t)\s+exist"
+    r"|页面不存在|页面未找到|找不到页面|内容不存在|笔记不存在",
+    re.I,
+)
+_BLOCKED_TITLE = re.compile(
+    r"access\s+denied|(?:(?:error\s+)?403\s+)?forbidden|(?:error\s+)?403|attention\s+required!?"
+    r"|(?:request\s+)?blocked|you\s+have\s+been\s+blocked|security\s+(?:check|verification)"
+    r"|captcha|human\s+verification|are\s+you\s+a\s+(?:human|robot)\??|安全验证|验证码|访问被拒绝",
+    re.I,
+)
+_RATE_TITLE = re.compile(
+    r"too\s+many\s+requests|(?:error\s+)?429(?:\s+too\s+many\s+requests)?|rate\s+limit(?:ed|\s+exceeded)?", re.I)
+_LOGIN_WORD = (r"(?:log\s*in|sign\s*in|sign\s*up|join\s+now|join\s+linkedin|register|"
+               r"create\s+(?:an\s+)?account|登录|登入|注册)")
+_LOGIN_TITLE = re.compile(
+    rf"{_LOGIN_WORD}(?:\s*(?:or|and|/|&|或)\s*{_LOGIN_WORD})*(?:\s+(?:to|on)\s+[\w.]+)?", re.I)
+_NF_BODY = re.compile(
+    r"this\s+page\s+(?:does\s+not|doesn['’]t)\s+exist"
+    r"|\bpage\s+(?:was\s+)?not\s+found"
+    r"|\b(?:post|tweet|content|profile|account|user|video|note)\s+(?:was\s+)?not\s+found"
+    r"|\b(?:post|tweet|page|content|video)\s+(?:does\s+not|doesn['’]t|no\s+longer)\s+exists?"
+    r"|page\s+you(?:['’]re|\s+are|\s+were)\s+looking\s+for"
+    r"|(?:could\s*n['’]?o?t|can\s*['’]?n?o?t|cannot|unable\s+to)(?:\s+seem\s+to)?\s+find\s+(?:the|that|this)\s+page"
+    r"|requested\s+url\s+was\s+not\s+found|\b404\s+not\s+found"
+    r"|页面不存在|页面未找到|找不到(?:该|此|这个)?页面|内容不存在|笔记不存在",
+    re.I,
+)
+_NF_HEADING = re.compile(
+    r"^#{1,6}\s*(?:404\s*[-:]?\s*)?(?:page\s+not\s+found|not\s+found|this\s+page\s+(?:does\s+not|doesn['’]t)\s+exist"
+    r"|页面不存在|页面未找到)[\s.!。！]*$",
+    re.I | re.M,
+)
+#: Links an error page tags with its own status, e.g. LinkedIn's `?trk=404_page`.
+_FROM_404_LINK = re.compile(r"[?&][\w-]+=404(?:[_-][\w-]+)?(?=[&)\s\"']|$)", re.I)
+_BLOCKED_BODY = re.compile(
+    r"blocked\s+by\s+network\s+security|you(?:['’]ve|\s+have)\s+been\s+blocked"
+    r"|access\s+(?:to\s+this\s+(?:page|resource)\s+)?(?:has\s+been\s+|is\s+)?denied"
+    r"|you\s+don['’]t\s+have\s+permission\s+to\s+access|request\s+(?:was\s+|has\s+been\s+)?blocked"
+    r"|verify\s+(?:that\s+)?you(?:['’]re|\s+are)\s+(?:a\s+)?human|are\s+you\s+a\s+(?:human|robot)|not\s+a\s+robot"
+    r"|(?:complete|solve|enter)\s+(?:the\s+|this\s+)?(?:captcha|security\s+check)|captcha\s+(?:required|challenge|verification)"
+    r"|unusual\s+traffic\s+from\s+your\s+(?:computer\s+)?network|checking\s+your\s+browser\s+before\s+accessing"
+    r"|enable\s+javascript\s+and\s+cookies\s+to\s+continue|prove\s+your\s+humanity"
+    r"|请完成安全验证|安全验证|访问被拒绝|请求被拒绝",
+    re.I,
+)
+_RATE_BODY = re.compile(
+    r"too\s+many\s+requests|rate\s+limit\s+exceeded|you(?:['’]ve|\s+have|\s+are)\s+(?:been\s+|being\s+)?rate[\s-]limited"
+    r"|请求过于频繁|访问过于频繁",
+    re.I,
+)
+#: Where sites send a logged-out reader instead of the requested page.
+_WALL_PATH = re.compile(
+    r"/(?:authwall|login|signin|sign_in|signup|uas/login|checkpoint|i/flow/login|accounts/login|account/login"
+    r"|users/sign_in)(?:[/?#]|$)", re.I)
+_JINA_STATUS = re.compile(r"^Warning:\s*Target URL returned error (\d{3})", re.M)
+_JINA_FINAL_URL = re.compile(r"^Final URL:[ \t]*(\S+)", re.M)
+
+_PUBLIC_HINT = ("This is the page the public reader was given; it says nothing about the user's own access. "
+                "Try the platform's site tool or the agent's own browser; do not treat this page as the content.")
+
+
+def _visible_text(text: str) -> str:
+    t = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r" \1 ", text)
+    t = re.sub(r"\[([^\]]*)\]\([^)]*\)", r" \1 ", t)
+    t = re.sub(r"(?:https?|blob):\S+", " ", t)
+    t = re.sub(r"[#*_>`|]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _title_has(pattern: "re.Pattern[str]", title: str) -> bool:
+    for segment in _TITLE_SEP.split(title):
+        segment = re.sub(r"[\s.!?。！？]+$", "", segment.strip())
+        if segment and pattern.fullmatch(segment):
+            return True
+    return False
+
+
+def page_problem(title, text, *, status=None, final_url=None, url=None):
+    """Return a ContentError when a fetched page is an error/block/login page, else None.
+
+    `status` is the HTTP status the reader reported for the target (Jina's
+    "Target URL returned error" line); `final_url` is where the target redirected.
+    """
+    title = str(title or "").strip()
+    text = str(text or "")
+    visible = _visible_text(text)
+    short = len(visible) <= _SHORT_PAGE_CHARS
+    error_status = isinstance(status, int) and status >= 400
+    said = f" (HTTP {status})" if error_status else ""
+
+    def not_found(reason: str):
+        return ContentError(NOT_FOUND, f"The page says this content does not exist{said}: {reason}")
+
+    def unusable(kind: str):
+        return ContentError(UPSTREAM_BROKEN, f"The public reader was given {kind}{said} instead of the content",
+                            hint=_PUBLIC_HINT)
+
+    # 1. The site reported a not-found status, or the page names itself a 404 page.
+    if status in (404, 410) and (short or _NF_BODY.search(visible) or re.search(r"\b404\b", title + text)):
+        return not_found("the site answered with a not-found page")
+    if _title_has(_NF_TITLE, title) and (short or error_status):
+        return not_found(f"page title is {title!r}")
+    if _NF_HEADING.search(text) and _FROM_404_LINK.search(text):
+        return not_found("the page is the site's not-found page")
+    if short and _NF_BODY.search(visible):
+        return not_found("the page text says the page does not exist")
+
+    # 2. Login or sign-up walls: the page names itself one, or the reader was redirected to one.
+    if _title_has(_LOGIN_TITLE, title):
+        return unusable(f"a login/sign-up page (title {title!r})")
+    if final_url and final_url != url and _WALL_PATH.search(urlsplit(final_url).path):
+        return unusable("a login wall (the link redirected to a sign-in page)")
+
+    # 3. Block, verification and rate-limit pages.
+    if status == 429 or (short and (_title_has(_RATE_TITLE, title) or _RATE_BODY.search(visible))):
+        return unusable("a rate-limit page")
+    if status in (401, 403, 451) and (short or _BLOCKED_BODY.search(visible)):
+        return unusable("an access-denied/block page")
+    if short and (_title_has(_BLOCKED_TITLE, title) or _BLOCKED_BODY.search(visible)):
+        return unusable("a block/verification page")
+    if error_status and status >= 500 and short:
+        return unusable("a server error page")
+    return None
 
 
 def _public_url(target: str) -> str:
@@ -138,9 +281,15 @@ def _parse_exa_text(text: str) -> list:
     return items
 
 
+def _jina_header(body: str) -> str:
+    return body.split("Markdown Content:", 1)[0] if "Markdown Content:" in body else body[:_ANTIBOT_SCAN_BYTES]
+
+
 def _parse_jina(url: str, body: str) -> dict:
-    title = re.search(r"^Title:\s*(.*)$", body, re.M)
-    published = re.search(r"^Published Time:\s*(.*)$", body, re.M)
+    header = _jina_header(body)
+    # [ \t]* not \s*: an empty "Title:" must not swallow the next header line.
+    title = re.search(r"^Title:[ \t]*(.*)$", header, re.M)
+    published = re.search(r"^Published Time:[ \t]*(.*)$", header, re.M)
     content = body.split("Markdown Content:", 1)[1] if "Markdown Content:" in body else body
     return make_item(
         title=title.group(1).strip() if title else None,
@@ -148,6 +297,15 @@ def _parse_jina(url: str, body: str) -> dict:
         published_at=published.group(1).strip() if published else None,
         text=content.strip(),
     )
+
+
+def _jina_page_problem(url: str, body: str, item: dict):
+    header = _jina_header(body)
+    status = _JINA_STATUS.search(header)
+    final = _JINA_FINAL_URL.search(header)
+    return page_problem(item.get("title"), item.get("text"), url=url,
+                        status=int(status.group(1)) if status else None,
+                        final_url=final.group(1) if final else None)
 
 
 class WebChannel(Channel):
@@ -212,14 +370,26 @@ class WebChannel(Channel):
 
     def _exa_read(self, *, target: str, timeout: float) -> list:
         url = _public_url(target)
-        text = _exa_call("web_fetch_exa", {"urls": [url], "maxCharacters": 20000}, timeout)
+        try:
+            text = _exa_call("web_fetch_exa", {"urls": [url], "maxCharacters": 20000}, timeout)
+        except ReachError as exc:
+            if exc.code in (UPSTREAM_BROKEN, RATE_LIMITED) and "error fetching url" in exc.message.casefold():
+                # Exa could not fetch this one page (e.g. ENTITY_NOT_FOUND): a fact
+                # about the page, not an Exa outage or quota, so Exa is not paused.
+                raise ContentError(UPSTREAM_BROKEN, exc.message, hint=_PUBLIC_HINT) from None
+            raise
         items = _parse_exa_text(text)
         if items:
             items[0]["url"] = items[0]["url"] or url
-            return items[:1]
-        if not text.strip():
+            item = items[0]
+        elif not text.strip():
             raise ReachError(UPSTREAM_BROKEN, "Exa returned no content")
-        return [make_item(url=url, text=text.strip())]
+        else:
+            item = make_item(url=url, text=text.strip())
+        problem = page_problem(item.get("title"), item.get("text"), url=url)
+        if problem is not None:
+            raise problem
+        return [item]
 
     def _jina_read(self, *, target: str, timeout: float) -> list:
         url = _public_url(target)
@@ -227,4 +397,8 @@ class WebChannel(Channel):
             body = self.read(url, timeout=timeout)
         except RuntimeError as exc:
             raise ReachError(UPSTREAM_BROKEN, str(exc)) from None
-        return [_parse_jina(url, body)]
+        item = _parse_jina(url, body)
+        problem = _jina_page_problem(url, body, item)
+        if problem is not None:
+            raise problem
+        return [item]

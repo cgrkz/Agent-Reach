@@ -57,6 +57,15 @@ class ReachError(Exception):
         self.hint = hint
 
 
+class ContentError(ReachError):
+    """The backend answered, but with no usable content (an error page, a block page, no post).
+
+    This describes the requested page, not the backend's health, so the
+    dispatcher never pauses the backend for it; other backends are still tried
+    unless the code is final.
+    """
+
+
 def _clean(text: object) -> str:
     return scrub_url_credentials(str(text)).strip()[:_MAX_MESSAGE_CHARS]
 

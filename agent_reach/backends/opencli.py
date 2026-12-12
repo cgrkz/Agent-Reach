@@ -27,6 +27,7 @@ def _opencli_error(text: str, login_hint: str):
 
     from agent_reach.runtime.result import (
         NEED_LOGIN,
+        NOT_FOUND,
         PLATFORM_BLOCKED,
         RATE_LIMITED,
         UPSTREAM_BROKEN,
@@ -48,6 +49,12 @@ def _opencli_error(text: str, login_hint: str):
         return ReachError(PLATFORM_BLOCKED, message, hint=upstream_hint)
     if code in {"RATE_LIMITED", "RATE_LIMIT"} or any(w in low for w in ("http 429", "too many requests", "访问过于频繁")):
         return ReachError(RATE_LIMITED, message)
+    if code == "NOT_FOUND" or (code == "EMPTY_RESULT" and re.search(r"\bHTTP (?:404|410)\b", message, re.I)):
+        # EMPTY_RESULT is OpenCLI's "no data / not found" exit; with the site's own
+        # 404 it is a definitive answer, not a broken tool (e.g. Reddit
+        # "post ... is not accessible (HTTP 404)"). A bare 404 under another code
+        # stays ambiguous: Instagram answers 404 when the login is missing.
+        return ReachError(NOT_FOUND, message)
     login_words = ("login", "log in", "logged in", "sign in", "http 401", "登录")
     if not re.search(r"\bHTTP 404\b", message, re.I) and (
             "AUTH" in code or "LOGIN" in code or any(w in low for w in login_words)):
