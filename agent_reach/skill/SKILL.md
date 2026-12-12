@@ -63,6 +63,11 @@ agent-reach read <链接>                   # 按链接自动选渠道
 
 - 小红书 read 只返回文字描述，不要声称看懂了图片或视频。
 - Boss 直聘搜索结果 `salary_encoded=true` 时绝不猜薪资数字；read 职位链接拿详情里的可读薪资。
+- 研究某个人、公司或话题时可用下列只读动作，都需要用户已在专用浏览器登录该站（公开职位除外）；遇到 `NEED_LOGIN` 按上面的规则停下：
+  - LinkedIn：`profile <主页链接或 handle>` 读个人主页（头衔、地点、简介、经历、教育）；`posts <主页链接或 handle>` 看此人最近的帖子及点赞/评论/转发数（只支持个人 /in/，不支持公司帖子）；`company <公司页链接或名称>` 读公司页（行业、规模、总部、成立年份、官网、关注数、简介）；`feed` 看用户自己的首页动态。`read <链接>` 遇到 /in/ 或 /company/ 链接会自动走 profile/company，帖子 /posts/、文章 /pulse/ 仍走网页读取。
+  - `linkedin people <关键词>` 搜人：每次调用都计入 LinkedIn 每月的人脉搜索商业额度，默认 3 条、最多 10 条。已知主页链接就直接用 profile；不要为了确认身份反复搜，也不要批量搜。
+  - X：`search` 可加 `--sort latest`（默认 top）、`--from <handle>`、`--has media|images|videos|links|replies`、`--exclude replies|retweets|media|links`、`--top N`（按互动量挑前 N 条）；查询里的 X 运算符（`"短语"`、`OR`、`lang:en`、`since:2026-01-01`）原样生效；这些筛选只在站内生效，`backend: public-web` 的结果不受筛选。`tweets` 和 `thread` 也支持 `--top N`，`thread` 支持 `--limit`（默认 50）。点赞、转发、回复、浏览数在 `raw` 里。
+  - X：`article <帖子链接/ID 或 x.com/i/article/<id>>` 读长文 Article 全文（Markdown）；`trending` 看当前账号所在地区的趋势话题；`list <列表 ID 或 x.com/i/lists/<id>>` 读列表时间线；`followers` / `following <handle>` 看关注关系（默认 5 条、最多 100 条，按需少量取）。
 - 各平台公开能做什么、Reach 补什么，见 [能力边界](references/capabilities.md)：用户问"能查什么/查得全吗"或要判断结果完整度时读它。
 
 ## 渠道
@@ -101,6 +106,6 @@ agent-reach read <链接>                   # 按链接自动选渠道
 
 ## 红线
 
-- 只读。发帖、评论、点赞、私信一律不做。
+- 只读。发帖、评论、点赞、私信、关注、加好友、发连接请求一律不做；也不读私信收件箱、人脉列表或账号数据分析。
 - 不替用户登录，不索要或输出密码、Cookie 等凭据。
 - 普通查询不改依赖、不自动更新。
