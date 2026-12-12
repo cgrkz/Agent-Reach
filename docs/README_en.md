@@ -1,3 +1,5 @@
+> **Research-reliability fork:** the top of [README.md](../README.md) explains what this fork changes (X, Reddit and LinkedIn reliability and speed) and how to install it.
+
 
 <h1 align="center">👁️ Agent Reach</h1>
 

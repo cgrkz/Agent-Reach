@@ -1,3 +1,118 @@
+# Agent Reach: research-reliability fork
+
+This is a fork of [Panniantong/Agent-Reach](https://github.com/Panniantong/Agent-Reach) 1.6.2, tuned for one job: letting AI agents (Claude Code, Codex, T3 Code and their subagents) research a topic on **X, Reddit and LinkedIn** quickly and without false results. It stays read-only like upstream: no posting, liking, following, messaging or connecting. The upstream README follows after the line below, unchanged.
+
+The `research-reliability` branch (the default) has the changes; `main` mirrors upstream.
+
+## Why
+
+A stress test of 1.6.2 on X, Reddit and LinkedIn found:
+
+- error pages returned as successful results ("Post Not Found", Reddit's "blocked by network security", LinkedIn sign-up walls);
+- Reddit search always failing over to web results 2–4 months old;
+- Reddit threads cut to about 20 top-level comments, with empty title, date and score;
+- every non-job LinkedIn link failing;
+- X followers, following and trending broken by X's markup changes;
+- slow repeat calls (a new tab and page load per call, and 10 s between searches).
+
+## What changed
+
+**Correctness (all sites)**
+- 404 / not-found / block / login-wall pages are never `ok: true`. They come back as `NOT_FOUND`, or as `UPSTREAM_BROKEN` with a hint.
+- A site's own "not found" is final; it no longer falls back to a page reader that would dress it up as content.
+- Missing X accounts and missing subreddits return `NOT_FOUND`. Impossible handles return `BAD_INPUT` before any request.
+- A missing login falls back to the checked public page where one exists, for example LinkedIn job pages.
+
+**X**
+- `twitter read <link>`: the requested post (not the thread root), with author, text and an ISO timestamp. `agent-reach read <x.com link>` uses it.
+- `twitter profile`: url, handle and a text summary (bio, location, join date, counts) are filled.
+- `twitter search`: `--sort top|latest`, `--from`, `--has`, `--exclude`, `--top N` (re-rank by engagement). X operators (`since:`, `lang:`, quotes, `OR`) pass through.
+- `twitter thread --limit/--top`, `twitter tweets --top`.
+- New read-only actions: `article` (X Articles as Markdown), `trending`, `list`, `followers`, `following`.
+  - OpenCLI 2.1.0's followers, following and trending adapters wait for page hooks X removed, so these three read the rendered page instead.
+
+**Reddit**
+- `reddit search` uses Reddit's own search page in the signed-in browser, so results are live. Options: `--sort relevance|hot|top|new|comments`, `--time hour..all`, `--subreddit`.
+- `reddit read`:
+  - up to 200 comments (`--comments`, `--sort best|top|new|controversial|old|qa`), parents kept;
+  - title, url, author, date, score, comment count and upvote ratio filled;
+  - share links (`/r/<sub>/s/<code>`) followed.
+- `reddit subreddit` reads the community page. Reddit blocks `/hot.json`, `/new.json` and `/rising.json` on some networks even when you're signed in. Options: `--sort hot|new|top|rising|controversial`, `--time`.
+
+**LinkedIn**
+- `agent-reach read <url>` routing:
+  - `/in/` goes to `profile`;
+  - `/company/` goes to `company`;
+  - `/jobs/view/` goes to the job reader;
+  - posts and articles go to the checked web reader.
+- New read-only actions:
+  - `profile` (headline, About, experience, education)
+  - `posts` (a person's posts)
+  - `company`
+  - `feed`
+  - `people` (each call counts against LinkedIn's monthly commercial-use limit)
+
+**Speed**
+- X, Reddit and LinkedIn each keep one warm OpenCLI tab (`OPENCLI_SITE_SLOTS=<site>:1`), so repeat calls skip the tab and page load.
+- Two searches on the same site start 5 s apart instead of 10 s.
+
+Measured sequentially on warm tabs, signed in, macOS:
+
+| Task | 1.6.2 | this fork |
+|---|---|---|
+| X search, back-to-back | 10–11 s | 3.5–4.5 s |
+| Reddit search, back-to-back | 10–11 s | 3.5–5 s |
+| X posts from one account | 3.4 s | 1.6 s |
+| X post read | 7.7–9 s | 5–6.7 s |
+| Subreddit listing | 8.9 s | 3.7–5.3 s |
+| Missing subreddit | 19 s, wrong error | 3.7 s, `NOT_FOUND` |
+
+## Install
+
+```bash
+uv tool install --force "git+https://github.com/cgrkz/Agent-Reach@research-reliability"
+agent-reach setup
+agent-reach add twitter
+agent-reach add reddit
+agent-reach add linkedin
+```
+
+Then sign in to each site yourself, in the Agent Reach browser window this opens:
+
+```bash
+agent-reach login twitter
+```
+
+Run the same command for `reddit` and `linkedin`. Use spare accounts where you can: sites may limit accounts that see automated reading.
+
+Don't run `agent-reach update` on this fork. It installs the official release and drops these changes. To update, re-run the `uv tool install` line above.
+
+## Settings
+
+| Variable | Default | Effect |
+|---|---|---|
+| `AGENT_REACH_SEARCH_INTERVAL` | `5` | Seconds between two searches on the same site. |
+| `AGENT_REACH_WARM_TABS` | on | `0` gives every call a new tab (upstream behaviour). |
+| `OPENCLI_SITE_SLOTS` | unset | Your own OpenCLI pool wins over the warm-tab default. |
+
+## Known limits
+
+- Reddit search returns at most about 100 posts per query, as snippets rather than full bodies. Use `reddit read` for the full post.
+- Reddit read does not expand "load more comments" links.
+- X followers and following stop when X stops loading more, at around 30 accounts.
+- OpenCLI's LinkedIn job reader fails on some listings. The public job page is used instead.
+- Facebook and the other upstream channels are unchanged and untested here.
+- Needs OpenCLI 2.x (tested with 2.1.0) and its Page API.
+
+## Tests
+
+```bash
+uv run --extra dev pytest -q
+```
+
+This runs about 870 unit tests, all mocked, so no site is contacted. Live results come from manual stress runs.
+
+---
 
 <h1 align="center">👁️ Agent Reach</h1>
 
