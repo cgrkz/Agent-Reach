@@ -64,6 +64,11 @@ The first time a site is used, if the user's Chrome is connected to the OpenCLI 
 
 - Xiaohongshu read returns text descriptions only; never claim to understand the images or video.
 - When a Boss Zhipin search result has `salary_encoded=true`, never guess the salary digits; read the job link for the readable salary in the detail.
+- To research a person, company or topic, use these read-only actions. All of them need the user to be logged in to that site in the dedicated browser (public jobs excepted); on `NEED_LOGIN`, stop as described above:
+  - LinkedIn: `profile <profile URL or handle>` reads a person's profile (headline, location, About, experience, education); `posts <profile URL or handle>` lists that person's recent posts with reaction/comment/repost counts (people at /in/ only; company posts are not supported); `company <company URL or name>` reads a company page (industry, size, HQ, founded, website, followers, About); `feed` reads the user's own home feed. `read <url>` sends /in/ and /company/ links to profile/company; posts (/posts/) and articles (/pulse/) still go to the Web reader.
+  - `linkedin people <keywords>` searches people. Every call counts against LinkedIn's monthly commercial-use limit on people search: 3 results by default, 10 at most. If you already have the profile URL, use profile; never repeat searches to confirm an identity or search in bulk.
+  - X: `search` takes `--sort latest` (default top), `--from <handle>`, `--has media|images|videos|links|replies`, `--exclude replies|retweets|media|links` and `--top N` (keep the N most engaging); X operators in the query (`"phrase"`, `OR`, `lang:en`, `since:2026-01-01`) work as typed. The filters apply on X itself; a `backend: public-web` result ignores them. `tweets` and `thread` also take `--top N`, and `thread` takes `--limit` (default 50). Like, repost, reply and view counts are in `raw`.
+  - X: `article <post link/id or x.com/i/article/<id>>` reads a long-form X Article in full (Markdown); `trending` lists trending topics for the logged-in account's region; `list <list id or x.com/i/lists/<id>>` reads a list timeline; `followers` / `following <handle>` show the follow graph (5 by default, 100 at most; take only what you need).
 - What each platform offers publicly and what Reach adds is in [Capability scope](references/capabilities.md): read it when the user asks "what can it get / is it complete" or you need to judge completeness.
 
 ## Channels
@@ -102,6 +107,6 @@ Any result with `meta.update` means a newer version exists. Mention it once per 
 
 ## Red lines
 
-- Read only. Never post, comment, like or message.
+- Read only. Never post, comment, like, message, follow, add friends or send connection requests; never read private inboxes, connection lists or account analytics.
 - Never log in for the user; never ask for or print passwords, cookies or other credentials.
 - Ordinary queries never change dependencies or update automatically.

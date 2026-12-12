@@ -102,12 +102,12 @@ This table reflects the current release.
 | v2ex | default | hot topics, nodes, topics with replies, users | nothing |
 | bilibili | default | search, video info, trending, subtitles | nothing; subtitles need a login (QR scan) |
 | reddit | optional | search posts, read text/comments, browse a subreddit | login |
-| linkedin | optional | search jobs, read job details | public jobs need nothing; in-site search needs a login |
+| linkedin | optional | search jobs, read job details, profiles, a person's posts, company pages, people search, home feed | public jobs need nothing; the rest needs a login |
 | xiaohongshu | optional | search notes, read text, view comments | login |
 | xueqiu | optional | real-time quotes, stock search, hot posts, hot stocks | quotes need nothing; hot posts and stocks need a login |
 | boss | optional | job and JD search | login |
 | xiaoyuzhou | optional | podcast transcription | Groq key |
-| twitter | experimental | search tweets, profiles, user tweets, threads | login |
+| twitter | experimental | search tweets (latest/author/type filters), profiles, user tweets, threads, long-form Articles, trends, lists, followers/following | login |
 | facebook | experimental | search, profiles | login |
 | instagram | experimental | user search, profiles, user posts | login |
 

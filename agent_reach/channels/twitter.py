@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Twitter/X — OpenCLI in the Agent Reach browser (experimental)."""
+"""Twitter/X — OpenCLI in the Agent Reach browser (experimental).
+
+Read-only by design: only the OpenCLI [read] commands in READ_COMMANDS are ever
+run. Posting, replying, liking, following, bookmarking, list editing, DMs and
+the user's notifications/bookmarks are not exposed.
+"""
 
 import datetime as _dt
 import re
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from agent_reach.backends.opencli import opencli_call, opencli_items
 from agent_reach.runtime.result import BAD_INPUT, UPSTREAM_BROKEN, ContentError, ReachError
@@ -21,10 +26,32 @@ _STATUS_PATH = re.compile(r"^/(?:[A-Za-z0-9_]{1,15}|i(?:/web)?)/status(?:es)?/([
 _PAGE_TITLE = re.compile(r"^(?P<name>.+?) \(@(?P<handle>[A-Za-z0-9_]{1,15})\) on (?:X|Twitter)$")
 #: Public page heading that carries the post text: `# Name on X: "text"`.
 _PAGE_POST = re.compile(r'^#{1,6}\s+.+? on (?:X|Twitter): "(?P<text>.*)"(?:\s*/\s*(?:X|Twitter))?\s*$', re.M)
+#: An X Article link: /i/article/<id> (or /<handle>/article/<id>).
+_ARTICLE_PATH = re.compile(r"^/(?:i|[A-Za-z0-9_]{1,15})/articles?/([0-9]{1,25})/?$")
+#: A list link: /i/lists/<id>.
+_LIST_PATH = re.compile(r"^/i/lists/([0-9]{1,25})(?:/|$)")
+_HANDLE = re.compile(r"[A-Za-z0-9_]{1,15}")
+#: Profile paths that are X pages, not handles.
+_NOT_HANDLES = frozenset({"i", "home", "explore", "search", "notifications", "messages", "settings", "login",
+                          "signup", "compose", "hashtag", "intent", "share"})
+
+#: Every `opencli twitter <command>` this channel can run; all are [read] in OpenCLI 2.1.0.
+READ_COMMANDS = frozenset({"search", "thread", "profile", "tweets", "article", "trending", "list-tweets",
+                           "followers", "following"})
+#: Upper bounds that keep account-list and list-timeline reads low-volume.
+LIMITS = {"trending": 50, "list": 100, "followers": 100, "following": 100}
+#: `search --sort` → OpenCLI `--product` (X's Top / Latest tabs).
+SEARCH_SORT = {"top": "top", "latest": "live"}
+SEARCH_HAS = ("media", "images", "videos", "links", "replies")
+SEARCH_EXCLUDE = ("replies", "retweets", "media", "links")
+_TOP_HELP = "keep the N most engaging of the fetched posts (likes, reposts, replies, bookmarks, views); 0 = off"
 
 
 def _x(args, timeout: float) -> list:
-    items = opencli_items(opencli_call("twitter", list(args), timeout=timeout, login_hint=_TWITTER_LOGIN_HINT))
+    args = list(args)
+    if not args or args[0] not in READ_COMMANDS:  # read-only guard; never reached by a declared action
+        raise ReachError(BAD_INPUT, f"twitter {args[0] if args else ''} is not a read action")
+    items = opencli_items(opencli_call("twitter", args, timeout=timeout, login_hint=_TWITTER_LOGIN_HINT))
     if not items:
         raise ReachError(UPSTREAM_BROKEN, "OpenCLI finished but returned no items")
     return items
@@ -42,6 +69,68 @@ def _status_id(target: str) -> Optional[str]:
     except ValueError:
         return None
     return match.group(1) if match else None
+
+
+def _article_target(target: str) -> Optional[str]:
+    """What `opencli twitter article` takes: the post id, or an /i/article/<id> link it resolves itself."""
+    target = str(target).strip()
+    tweet_id = _status_id(target)
+    if tweet_id is not None:
+        return tweet_id
+    if not host_matches(target, "x.com", "twitter.com"):
+        return None
+    try:
+        match = _ARTICLE_PATH.match(urlsplit(target).path)
+    except ValueError:
+        return None
+    return f"https://x.com/i/article/{match.group(1)}" if match else None
+
+
+def _list_id(target: str) -> Optional[str]:
+    """The numeric id of a list link (x.com/i/lists/<id>) or a bare id."""
+    target = str(target).strip()
+    if target.isdigit() and len(target) <= 25:
+        return target
+    if not host_matches(target, "x.com", "twitter.com"):
+        return None
+    try:
+        match = _LIST_PATH.match(urlsplit(target).path)
+    except ValueError:
+        return None
+    return match.group(1) if match else None
+
+
+def _handle(target: str) -> Optional[str]:
+    """A handle from "@name", "name" or an x.com/<name> profile link."""
+    target = str(target).strip()
+    if host_matches(target, "x.com", "twitter.com"):
+        try:
+            parts = [p for p in urlsplit(target).path.split("/") if p]
+        except ValueError:
+            return None
+        target = parts[0] if len(parts) == 1 else ""
+    target = target.lstrip("@")
+    return target if _HANDLE.fullmatch(target) and target.lower() not in _NOT_HANDLES else None
+
+
+def _post_item(item: dict) -> dict:
+    """One post like `read` returns it: author handle, x.com/<handle>/status/<id> url, ISO time.
+
+    Engagement counts (likes, retweets, replies, views) stay in raw.
+    """
+    raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+    author = raw.get("author") if isinstance(raw.get("author"), str) else item.get("author")
+    author = str(author or "").strip().lstrip("@")
+    tweet_id = str(raw.get("id") or "")
+    url = item.get("url")
+    if _HANDLE.fullmatch(author) and tweet_id.isdigit():
+        url = f"https://x.com/{author}/status/{tweet_id}"  # search rows link to /i/status/<id>
+    return {**item, "title": None, "url": url, "author": author or None,
+            "published_at": _iso(item.get("published_at"))}
+
+
+def _top(args: list, top: int) -> list:
+    return args + ["--top-by-engagement", str(top)] if top else args
 
 
 def _iso(value) -> Optional[str]:
@@ -97,10 +186,17 @@ class TwitterChannel(Channel):
     actions = (
         Action(
             "search",
-            "Search tweets",
+            "Search posts. Raw X operators in the query (\"exact phrase\", OR, -word, lang:en, "
+            "since:YYYY-MM-DD, until:, from:, min_faves:) pass through unchanged. --sort/--from/--has/"
+            "--exclude/--top apply on X itself; a public-web result (backend public-web) ignores them",
             (
                 Param("query", "what to search for"),
                 Param("limit", "max results", required=False, type=int, default=5),
+                Param("sort", "top (default) or latest", required=False, default="top"),
+                Param("from", "only posts by this handle", required=False),
+                Param("has", "only posts with: " + "|".join(SEARCH_HAS), required=False),
+                Param("exclude", "leave out: " + "|".join(SEARCH_EXCLUDE), required=False),
+                Param("top", _TOP_HELP, required=False, type=int, default=0),
             ),
             (("opencli", "_opencli_search"),),
             live_test={"query": "openai", "limit": 2},
@@ -126,14 +222,63 @@ class TwitterChannel(Channel):
             (
                 Param("username", "handle without @"),
                 Param("limit", "max tweets", required=False, type=int, default=5),
+                Param("top", _TOP_HELP, required=False, type=int, default=0),
             ),
             (("opencli", "_opencli_tweets"),),
         ),
         Action(
             "thread",
             "A tweet with its replies",
-            (Param("target", "tweet id or link"),),
+            (
+                Param("target", "tweet id or link"),
+                Param("limit", "max posts in the thread", required=False, type=int, default=50),
+                Param("top", _TOP_HELP, required=False, type=int, default=0),
+            ),
             (("opencli", "_opencli_thread"),),
+        ),
+        Action(
+            "article",
+            "Read a long-form X Article as Markdown: title, author, full text (login)",
+            (Param("target", "post link or id that carries the Article, or an x.com/i/article/<id> link"),),
+            (("opencli", "_opencli_article"),),
+            timeout=60,
+        ),
+        Action(
+            "trending",
+            "Trending topics on X for the logged-in account's region (login)",
+            (Param("limit", f"max topics (1-{LIMITS['trending']})", required=False, type=int, default=10),),
+            (("opencli", "_opencli_trending"),),
+            timeout=60,
+        ),
+        Action(
+            "list",
+            "Recent posts from an X list timeline (login)",
+            (
+                Param("target", "list id or x.com/i/lists/<id> link"),
+                Param("limit", f"max posts (1-{LIMITS['list']})", required=False, type=int, default=10),
+            ),
+            (("opencli", "_opencli_list"),),
+            timeout=60,
+        ),
+        Action(
+            "followers",
+            "Accounts that follow a user: handle, name, bio (login)",
+            (
+                Param("username", "handle without @ (or an x.com/<handle> link)"),
+                Param("limit", f"max accounts (1-{LIMITS['followers']})", required=False, type=int, default=5),
+            ),
+            (("opencli", "_opencli_followers"),),
+            timeout=60,
+        ),
+        Action(
+            "following",
+            "Accounts a user follows: handle, name, bio, follower count (login)",
+            (
+                Param("username", "handle without @ (or an x.com/<handle> link)"),
+                Param("limit", f"max accounts (1-{LIMITS['following']})", required=False, type=int, default=5),
+            ),
+            (("opencli", "_opencli_following"),),
+            timeout=60,
         ),
     )
 
@@ -147,6 +292,31 @@ class TwitterChannel(Channel):
     def validate_params(self, action: str, params: dict) -> None:
         if action == "read" and _status_id(params["target"]) is None:
             raise ReachError(BAD_INPUT, "target must be an x.com/twitter.com post link (…/status/<id>) or a post id")
+        if action == "article" and _article_target(params["target"]) is None:
+            raise ReachError(BAD_INPUT, "target must be a post link or id carrying an X Article, "
+                                        "or an x.com/i/article/<id> link")
+        if action == "list" and _list_id(params["target"]) is None:
+            raise ReachError(BAD_INPUT, "target must be a list id or an x.com/i/lists/<id> link")
+        if action in ("followers", "following"):
+            handle = _handle(params["username"])
+            if handle is None:
+                raise ReachError(BAD_INPUT, "username must be an X handle (letters, digits, _; up to 15)")
+            params["username"] = handle
+        if action in LIMITS and params.get("limit", 1) > LIMITS[action]:
+            raise ReachError(BAD_INPUT, f"limit must be at most {LIMITS[action]} for twitter {action}")
+        if params.get("top", 0) < 0:
+            raise ReachError(BAD_INPUT, "top must be 0 (off) or a positive number")
+        if action == "search":
+            if params["sort"] not in SEARCH_SORT:
+                raise ReachError(BAD_INPUT, "sort must be top or latest")
+            for name, choices in (("has", SEARCH_HAS), ("exclude", SEARCH_EXCLUDE)):
+                if params.get(name) is not None and params[name] not in choices:
+                    raise ReachError(BAD_INPUT, f"{name} must be one of: {', '.join(choices)}")
+            if params.get("from") is not None:
+                handle = _handle(params["from"])
+                if handle is None:
+                    raise ReachError(BAD_INPUT, "from must be an X handle (letters, digits, _; up to 15)")
+                params["from"] = handle
 
     def public_item(self, action: str, params: dict, item: dict) -> Optional[dict]:
         """Accept a public post page only when it names the author and carries the post text."""
@@ -162,8 +332,18 @@ class TwitterChannel(Channel):
 
     # ── unified entry backends ──
 
-    def _opencli_search(self, *, query: str, limit: int, timeout: float) -> list:
-        return _x(["search", query, "--limit", str(limit)], timeout)[:limit]
+    def _opencli_search(self, *, query: str, limit: int, timeout: float, sort: str = "top", top: int = 0,
+                        **filters) -> list:
+        # The query goes through as one argument, so X operators in it reach X unchanged. A query
+        # that starts with "-" (X's exclusion operator) would be read as an OpenCLI flag; a leading
+        # space keeps it positional, and OpenCLI trims it before searching.
+        if query.startswith("-"):
+            query = " " + query
+        args = ["search", query, "--limit", str(limit), "--product", SEARCH_SORT.get(sort, "top")]
+        for name in ("from", "has", "exclude"):
+            if filters.get(name):
+                args += [f"--{name}", str(filters[name])]
+        return [_post_item(item) for item in _x(_top(args, top), timeout)[:limit]]
 
     def _opencli_read(self, *, target: str, timeout: float) -> list:
         tweet_id = _status_id(target)
@@ -178,14 +358,55 @@ class TwitterChannel(Channel):
             # That says nothing about the tool's health, so it is not paused; the
             # checked public page then decides between "not found" and readable.
             raise ContentError(UPSTREAM_BROKEN, f"X returned no post with id {tweet_id}")
-        return [{**post, "title": None, "published_at": _iso(post.get("published_at"))}]
+        return [_post_item(post)]
 
     def _opencli_profile(self, *, username: str, timeout: float) -> list:
         return [_profile_item(item) for item in _x(["profile", username.lstrip("@")], timeout)[:1]]
 
-    def _opencli_tweets(self, *, username: str, limit: int, timeout: float) -> list:
-        return _x(["tweets", username.lstrip("@"), "--limit", str(limit)], timeout)[:limit]
+    def _opencli_tweets(self, *, username: str, limit: int, timeout: float, top: int = 0) -> list:
+        # --page-delay only applies between timeline pages: 1 s instead of upstream's 2 s
+        # when a large limit needs more than one page; a single page never waits.
+        args = ["tweets", username.lstrip("@"), "--limit", str(limit), "--page-delay", "1"]
+        return [_post_item(item) for item in _x(_top(args, top), timeout)[:limit]]
 
-    def _opencli_thread(self, *, target: str, timeout: float) -> list:
+    def _opencli_thread(self, *, target: str, timeout: float, limit: int = 50, top: int = 0) -> list:
         tweet_id = _status_id(target) or str(target).rstrip("/").split("/")[-1].split("?")[0]
-        return _x(["thread", tweet_id], timeout)
+        return [_post_item(item) for item in _x(_top(["thread", tweet_id, "--limit", str(limit)], top), timeout)]
+
+    def _opencli_article(self, *, target: str, timeout: float) -> list:
+        arg = _article_target(target)
+        if arg is None:
+            raise ReachError(BAD_INPUT, "target must be a post link or id carrying an X Article")
+        # Rows: title, author, content (Markdown), url. A long post without an
+        # Article comes back as title "(Note Tweet)" with its full text.
+        return [{**item, "published_at": _iso(item.get("published_at"))} for item in _x(["article", arg], timeout)[:1]]
+
+    def _opencli_trending(self, *, limit: int, timeout: float) -> list:
+        items = []
+        for item in _x(["trending", "--limit", str(limit)], timeout)[:limit]:
+            raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+            topic = str(raw.get("topic") or "").strip()
+            if not topic:
+                continue
+            items.append({**item, "title": topic, "text": raw.get("category") or None,
+                          "url": "https://x.com/search?q=" + quote(topic, safe="")})
+        return items
+
+    def _opencli_list(self, *, target: str, limit: int, timeout: float) -> list:
+        list_id = _list_id(target)
+        if list_id is None:
+            raise ReachError(BAD_INPUT, "target must be a list id or an x.com/i/lists/<id> link")
+        return [_post_item(item) for item in _x(["list-tweets", list_id, "--limit", str(limit)], timeout)[:limit]]
+
+    def _accounts(self, command: str, username: str, limit: int, timeout: float) -> list:
+        handle = _handle(username)
+        if handle is None:
+            raise ReachError(BAD_INPUT, "username must be an X handle")
+        # The handle is always given: without it upstream lists the logged-in account's own.
+        return [_profile_item(item) for item in _x([command, handle, "--limit", str(limit)], timeout)[:limit]]
+
+    def _opencli_followers(self, *, username: str, limit: int, timeout: float) -> list:
+        return self._accounts("followers", username, limit, timeout)
+
+    def _opencli_following(self, *, username: str, limit: int, timeout: float) -> list:
+        return self._accounts("following", username, limit, timeout)
